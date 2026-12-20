@@ -232,8 +232,11 @@ client.on(Events.InteractionCreate, async (interaction) => {
   const ctx = makeCtx({ interaction, client });
   ctx.args = [];
   try {
-    // Beat Discord's 3-second interaction ACK deadline BEFORE any DB/network work on heavy commands.
-    if (cmd.heavy) await ctx.defer();
+    // Acknowledge every slash command immediately. Even lightweight commands
+    // may wait on blacklist/guild settings or cold database/network work in
+    // dispatch; leaving those unacknowledged triggers Discord's 3-second
+    // "Application did not respond" timeout.
+    await ctx.defer();
     await dispatch(cmd, ctx, ctx.args);
   } catch (e) {
     logger.error({ err: String(e?.stack || e).slice(0, 600), cmd: cmd.name }, 'slash command crashed');
