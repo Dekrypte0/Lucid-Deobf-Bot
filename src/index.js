@@ -227,22 +227,35 @@ async function dispatch(cmd, ctx, rawArgs) {
 // ---- slash interactions -----------------------------------------------------
 client.on(Events.InteractionCreate, async (interaction) => {
   if (!interaction.isChatInputCommand()) return;
-  const cmd = commandByName(interaction.commandName);
-  if (!cmd) return;
-  const ctx = makeCtx({ interaction, client });
-  ctx.args = [];
+
+  // Acknowledge before option parsing, cache lookups, and dispatch. Discord
+  // expires an interaction after 3 seconds; even context construction can
+  // throw or be delayed, so it must happen only after this ACK.
   try {
-    // Acknowledge every slash command immediately. Even lightweight commands
-    // may wait on blacklist/guild settings or cold database/network work in
-    // dispatch; leaving those unacknowledged triggers Discord's 3-second
-    // "Application did not respond" timeout.
-    await ctx.defer();
+    await interaction.deferReply();
+  } catch (e) {
+    logger.error({ err: String(e?.stack || e).slice(0, 600), cmd: interaction.commandName }, 'slash command acknowledgement failed');
+    return;
+  }
+
+  const cmd = commandByName(interaction.commandName);
+  if (!cmd) {
+    await interaction.editReply('I could not find that command. Please remove and re-add the bot commands.').catch(() => {});
+    return;
+  }
+
+  let ctx;
+  try {
+    ctx = makeCtx({ interaction, client });
+    ctx.args = [];
     await dispatch(cmd, ctx, ctx.args);
   } catch (e) {
     logger.error({ err: String(e?.stack || e).slice(0, 600), cmd: cmd.name }, 'slash command crashed');
+    const message = errorReply('Unexpected error', String(e?.message || e).slice(0, 500));
     try {
-      await ctx.reply(errorReply('Unexpected error', String(e.message || e).slice(0, 500)));
-    } catch { /* reply already sent */ }
+      if (ctx) await ctx.reply(message);
+      else await interaction.editReply(message);
+    } catch { /* reply already sent or interaction expired */ }
   }
 });
 
