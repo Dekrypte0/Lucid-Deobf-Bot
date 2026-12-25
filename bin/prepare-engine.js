@@ -78,9 +78,11 @@ async function main() {
       console.warn(`engine source failed: ${String(e.message || e).slice(0, 200)}`);
     }
   }
-  console.error(`FATAL: could not prepare the engine: ${String(lastErr?.message || lastErr)}`);
-  console.error('Set ENGINE_URL or ENGINE_PATH, or publish the release asset.');
-  process.exit(1);
+  console.error(`Engine unavailable: ${String(lastErr?.message || lastErr)}`);
+  console.error('Starting the Discord bot in degraded mode. Deobfuscation requires a valid ENGINE_URL or ENGINE_PATH.');
+  // Do not terminate the bot process: lightweight Discord commands and the
+  // health endpoint should remain available while the engine asset is fixed.
+  return;
 }
 
 function verify(binPath) {
