@@ -31,8 +31,8 @@ async function okAsync(name, fn) {
 }
 
 console.log('ported: registry');
-ok('five ported families registered', () => {
-  for (const id of ['clyde', 'luaobfuscator_com', 'prostone', 'ironveil', 'moonveil']) {
+ok('six ported families registered', () => {
+  for (const id of ['clyde', 'luaobfuscator_com', 'prostone', 'ironveil', 'moonveil', 'prometheus']) {
     assert.ok(portedFamilyFor(id), `${id} missing`);
     assert.ok(fs.existsSync(path.join(here, '..', 'vendor', 'omnidbf', 'deobfuscators', PORTED_FAMILIES[id].mod)), `${id} module missing on disk`);
   }
@@ -94,6 +94,18 @@ await okAsync('ChaoticEvil sample reconstructs', async () => {
   assert.ok(r.output.length > 500, 'output too small');
   const v = verifyCode(r.output, { lang: 'lua', filename: 'lo.lua' });
   assert.notStrictEqual(v.status, 'failed', `not parseable: ${v.detail}`);
+});
+
+console.log('ported: Prometheus (MIT fallback deobfuscator)');
+await okAsync('real weak-preset Prometheus fixture is recovered without the Rust engine', async () => {
+  const input = path.join(here, 'fixtures', 'prometheus-weak-obf.lua');
+  const r = await runPorted('prometheus', input, { timeoutMs: 120_000 });
+  assert.ok(r.ok, `miss: ${r.error}`);
+  for (const marker of ['GetService', 'Players', 'LocalPlayer', 'WalkSpeed']) {
+    assert.ok(r.output.includes(`"${marker}"`), `decoded marker ${marker} missing`);
+  }
+  const v = verifyCode(r.output, { lang: 'lua', filename: 'prometheus.lua' });
+  assert.notStrictEqual(v.status, 'failed', `output not parseable: ${v.detail}`);
 });
 
 console.log('ported: Prostone (Prometheus-derived AST+VM pipeline)');

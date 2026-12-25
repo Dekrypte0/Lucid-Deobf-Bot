@@ -12,6 +12,7 @@
  *   clyde            — Clyde static VM inverter (stack/reg/max, lifted output)
  *   luaobfuscator_com— LuaObfuscator.com reconstruction (ast + vm lift)
  *   prostone         — Prostone AST+VM pipeline (Prometheus-derived, own parser)
+ *   prometheus       — Prometheus AST/VM deobfuscator (MIT, separately licensed; fallback tier)
  *   ironveil         — Ironveil V1 static engine
  *   moonveil         — MoonVeil static envelope peel + honest stub messaging
  *
@@ -53,6 +54,12 @@ export const PORTED_FAMILIES = {
     detect: null,
     deobf: 'prostone:deobfuscate',
     how: 'Prostone AST+VM pipeline (ported OmniDBF deobf)',
+  },
+  prometheus: {
+    mod: 'Prometheus-Deobfuscator/src/index.js',
+    detect: null,
+    deobf: 'prometheus:deobfuscate',
+    how: 'Prometheus AST/VM deobfuscator (LeakD, MIT)',
   },
   ironveil: {
     mod: 'ironveil_deob.js',

@@ -55,6 +55,17 @@ async function main() {
   }
 
   // ---- per-module calling conventions (match OmniDBF bot.js usage) --------
+  if (deobfFn === 'prometheus:deobfuscate') {
+    // The standalone MIT tool is a static AST/VM pipeline. It parses and
+    // transforms source; it does not execute the submitted Lua program.
+    const { deobfuscate } = mod;
+    const r = deobfuscate(src, { name: path.basename(inputPath) });
+    const code = String(r?.code || '');
+    if (!code.trim()) throw new Error('Prometheus deobfuscator produced empty output');
+    if (code.length > maxOut) throw new Error(`output ${code.length}B exceeds budget`);
+    return emit({ ok: true, output: code, stats: r.stats || null, meta: r.detected || null });
+  }
+
   if (deobfFn === 'prostone:deobfuscate') {
     // ProstoneDeobf deobfuscate(source, { name, detect }) -> { code, ... }.
     // Their own identify() throws NotPrometheusError for non-family input —
