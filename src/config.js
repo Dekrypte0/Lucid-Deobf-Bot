@@ -21,7 +21,7 @@ export const CONFIG = {
   pastefyToken: process.env.PASTEFY_TOKEN || '',
   pastefyExpireDays: num('PASTEFY_EXPIRE_DAYS', 30),
 
-  engineUrl: process.env.ENGINE_URL || 'https://github.com/LegendXD221/BypassX-Deobf-Bot/releases/latest/download/bypassx-deobf.gz',
+  engineUrl: process.env.ENGINE_URL || 'https://github.com/Dekrypte0/Lucid-Deobf-Bot/releases/latest/download/bypassx-deobf.gz',
   enginePath: process.env.ENGINE_PATH || '',
   externalEnginesUrl: process.env.EXTERNAL_ENGINES_URL || 'https://github.com/Dekrypte0/Lucid-Deobf-Bot/releases/download/external-engines-v1/external-engines.tar.gz',
   externalBinDir: process.env.EXTERNAL_BIN_DIR || '',

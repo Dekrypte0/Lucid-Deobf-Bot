@@ -40,6 +40,7 @@ const SUITES = [
   { name: 'envlog.js', timeoutMs: 300_000 },       // env logger V2: global-env access recorder + evidence store (v2.25.0)
   { name: 'dex-upgrades.js' },                     // dex src upgrades — Luarmor/Hercules/MoonSec detect, executor aliases, IOC/redact
   { name: 'external-engines.js', timeoutMs: 180_000 }, // v2.26.0 — seven vendored upstream engine bridges
+  { name: 'engine-legacy.js', timeoutMs: 120_000 },      // v0.1.0 bot adapter: deobfuscate translation + echo rejection
 ];
 
 let failed = 0;

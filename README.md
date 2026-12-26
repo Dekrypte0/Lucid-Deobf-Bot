@@ -2,7 +2,7 @@
 
 **The best Discord bot for deobfuscating code.** Send an obfuscated file or a link — get back clean, readable source via [Pastefy](https://pastefy.app), with the obfuscator auto-detected and a **confidence percentage** shown for every guess.
 
-Powered by the [BypassX Deobf](https://github.com/LegendXD221/BypassX-Deobf) static analysis engine (64 Rust crates, engine 0.12.0) — the same engine behind the [web API](https://bypassx-deobf.onrender.com) — plus [webcrack](https://github.com/j4k0xb/webcrack) for JavaScript.
+Powered by the repo-owned BypassX Rust engine (`engine/`, v0.1.0 static Lua/Luau rewrites) through a CLI adapter, plus webcrack for JavaScript and the vendored upstream engines listed below. The 0.12.0/64-crate engine source is not vendored; pyArmor/py decompile are unavailable until a 0.12.0 build is restored.
 
 ---
 
@@ -32,7 +32,7 @@ Powered by the [BypassX Deobf](https://github.com/LegendXD221/BypassX-Deobf) sta
 | **Hercules** | V2.x (latest) | full devirt + vendored .NET 8 Hercules engine (`.hcs`) |
 | **PSU** | 4.x | vendored `nestedexpression/PSU-Deobfuscator` static devirtualizer + unluac 5.1 (`.psu`; needs Java) |
 | **obfuscator.io** | v4.x latest | webcrack + vendored static JS deobfuscator (`.obfio`) |
-| **pyArmor** | v6 / v7 / v8 / **v9-pro** | static unpack → reconstructed `.pyc` → decompile; zip the obfuscator output (script + `pyarmor_runtime_*`) for v8/v9 |
+| **pyArmor** | v6 / v7 / v8 / **v9-pro** | not supported by the bundled 0.1.0 engine (no pyarmor/py decompile); point `ENGINE_URL` at a 0.12.0 engine build to restore this row |
 | **UPX** | 3.x–5.x | packer chains via engine auto; unpacked binary returns as a Discord attachment |
 | luau bytecode, SLua, WeAreDevs | latest | engine families |
 
@@ -230,8 +230,8 @@ part is verified fetchable.
 ## Quick start (self-host)
 
 ```bash
-git clone https://github.com/LegendXD221/BypassX-Deobf-Bot
-cd BypassX-Deobf-Bot
+git clone https://github.com/Dekrypte0/Lucid-Deobf-Bot.git
+cd Lucid-Deobf-Bot
 npm install
 cp .env.example .env   # fill in DISCORD_TOKEN + CLIENT_ID
 npm start
@@ -240,7 +240,7 @@ npm start
 1. Create an application at the [Discord Developer Portal](https://discord.com/developers/applications) → **Bot** → Reset Token → copy into `.env`.
 2. **Enable `MESSAGE CONTENT INTENT`** on the same page (required for prefix commands).
 3. Copy the **Application ID** into `CLIENT_ID` (slash commands self-register on boot; set `GUILD_ID` for instant guild-only registration while developing).
-4. `npm start` downloads the deobf engine once (~50 MB) from the GitHub release, then connects.
+4. `npm start` downloads the small static engine once from the GitHub release, then connects.
 
 Local testing without Discord:
 
@@ -251,6 +251,7 @@ node test/run.js path/to/obfuscated.lua        # detect + deobf + paste
 node test/run.js --detect-only file.lua        # detection report only
 node test/links.js                             # link support: unit + live fetch tests
 node test/e2e-links.js                         # link → deobf end-to-end (needs engine)
+node test/engine-legacy.js                      # 0.1.0 bot adapter + echo rejection (needs engine build)
 ```
 
 ## Deploy on a VPS (pm2, 24/7)
@@ -259,7 +260,7 @@ Reference deployment (Ubuntu 22.04+/Debian 12+, node ≥ 22 from apt):
 
 ```bash
 apt-get install -y nodejs npm git ca-certificates cron
-git clone https://github.com/LegendXD221/BypassX-Deobf-Bot.git /opt/lucid-deobf
+git clone https://github.com/Dekrypte0/Lucid-Deobf-Bot.git /opt/lucid-deobf
 cd /opt/lucid-deobf && npm ci --omit=dev && node bin/prepare-engine.js
 cp .env.example .env && nano .env      # DISCORD_TOKEN + CLIENT_ID (+ DATABASE_URL optional)
 npm i -g pm2
@@ -359,7 +360,7 @@ Built standing on excellent open-source work:
 - [neosnappp/moonsec-v2-deobfuscator](https://github.com/neosnappp/moonsec-v2-deobfuscator), [nestedexpression/Prometheus-Deobfuscator](https://github.com/nestedexpression/Prometheus-Deobfuscator), [nestedexpression/IronveilV1](https://github.com/nestedexpression/IronveilV1), [nestedexpression/lua-deobfuscators](https://github.com/nestedexpression/lua-deobfuscators), [nestedexpression/PSU-Deobfuscator](https://github.com/nestedexpression/PSU-Deobfuscator), [Bytecoded1337/77fuscatorDeobfuscator](https://github.com/Bytecoded1337/77fuscatorDeobfuscator), [prostone4/Moonveil-1.4.5-Deobfuscator](https://github.com/prostone4/Moonveil-1.4.5-Deobfuscator) — vendored upstream engines (v2.26.0)
 - [upx/upx](https://github.com/upx/upx), [Pastefy](https://pastefy.app)
 
-**What this bot adds over the OSS bots:** 27-service detection with confidence %, Luraph v11–v15.1 wire decryption, a 64-crate static engine (Lua VMs + Python + packers in one), a jailed-VM dynamic constant harvester for escrow builds, pure-output policy, honest walls, Components V2 UX, dual prefix/slash commands, 24/7 free-tier keep-alive, and hardened sandboxing.
+**What this bot adds over the OSS bots:** 27-service detection with confidence %, Luraph v11–v15.1 wire decryption, a jailed-VM dynamic constant harvester for escrow builds, pure-output policy, honest walls, Components V2 UX, dual prefix/slash commands, 24/7 free-tier keep-alive, and hardened sandboxing. The bundled Rust engine is the repo-owned 0.1.0 static Lua/Luau rewriter via a CLI adapter; most VM/Python/packer recovery comes from the vendored upstream engines and ported lifters.
 
 ## License
 

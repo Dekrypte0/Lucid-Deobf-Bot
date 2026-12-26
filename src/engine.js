@@ -37,9 +37,14 @@ const state = {
   probed: false,
   available: false,
   version: null,
+  legacy: false,
   active: 0,
   queue: [],
 };
+
+function isLegacyVersion(version) {
+  return typeof version === 'string' && /^(?:bypassx-deobf\s+)?0\.1\./.test(version.trim());
+}
 
 export function enginePath() {
   if (CONFIG.enginePath) return CONFIG.enginePath;
@@ -51,6 +56,12 @@ export function enginePath() {
  *  install instead of showing "preparing…" forever. */
 export async function probe() {
   if (state.probed && state.available) return { available: state.available, version: state.version };
+  await probeInternal();
+  return { available: state.available, version: state.version };
+}
+
+async function probeInternal() {
+  if (state.probed && state.available) return { available: state.available, version: state.version };
   state.probed = true;
   const p = enginePath();
   try {
@@ -61,12 +72,17 @@ export async function probe() {
     }
     state.available = false;
     state.version = null;
+    state.legacy = false;
     return { available: false, version: null };
   }
   const r = await spawnHardened(p, ['--version'], { timeoutMs: 15_000, label: 'engine --version' });
   state.available = r.code === 0;
   state.version = (r.stdout.trim().split('\n')[0] || '').slice(0, 80) || (state.available ? 'unknown' : null);
-  logger.info({ version: state.version, path: p }, 'engine probe');
+  state.legacy = state.available && isLegacyVersion(state.version);
+  logger.info({ version: state.version, legacy: state.legacy, path: p }, 'engine probe');
+  if (state.legacy) {
+    logger.warn({ version: state.version, path: p }, 'engine: legacy 0.1.0 CLI — generic Lua/Luau rewrites only; pyarmor/py decompile unavailable');
+  }
   return { available: state.available, version: state.version };
 }
 
@@ -137,17 +153,64 @@ export function pickCodeFiles(files) {
     .sort((a, b) => b.size - a.size);
 }
 
+async function sameFile(a, b) {
+  try {
+    const [x, y] = await Promise.all([fsp.readFile(a), fsp.readFile(b)]);
+    return x.equals(y);
+  } catch {
+    return false;
+  }
+}
+
+function optionValue(args, name) {
+  const i = args.indexOf(name);
+  return i >= 0 ? (args[i + 1] ?? null) : null;
+}
+
+/** Adapt bot commands to the 0.1.0 `deobfuscate` CLI; it has no subcommands. */
+async function runLegacy(args, { inputDir, outDir, workDir }) {
+  const sub = args[0];
+  const base = { code: 2, stdout: '', stderr: '', outDir, workDir };
+  if (sub === 'lua') {
+    const input = args[2];
+    const out = optionValue(args, '--out') || optionValue(args, '-o');
+    if (!input || !out) return { ...base, stderr: 'legacy adapter: missing input or --out' };
+    const r = await runEngine(['deobfuscate', input, '--out', out], { inputDir, outDir, workDir, label: 'legacy lua peel' });
+    if (r.code === 0 && await sameFile(input, out)) {
+      return { ...r, code: 1, stderr: 'legacy engine: output identical to input' };
+    }
+    return r;
+  }
+  if (sub === 'auto') {
+    const input = args[1];
+    const outDir = optionValue(args, '-o') || optionValue(args, '--out');
+    if (!input || !outDir) return { ...base, stderr: 'legacy adapter: missing input or -o' };
+    const outFile = path.join(outDir, 'recovered.lua');
+    const r = await runEngine(['deobfuscate', input, '--out', outFile], { inputDir, outDir, workDir, label: 'legacy auto' });
+    if (r.code === 0 && await sameFile(input, outFile)) {
+      return { ...r, code: 1, stderr: 'legacy engine: output identical to input' };
+    }
+    return r;
+  }
+  if (sub === 'pyarmor') return { ...base, stderr: 'legacy engine 0.1.0 does not implement pyarmor unpack' };
+  if (sub === 'py') return { ...base, stderr: 'legacy engine 0.1.0 does not implement py decompile' };
+  return { ...base, stderr: `legacy adapter: unsupported command: ${sub}` };
+}
+
 /**
  * Stage A — targeted Lua peel for a known engine family.
  * Returns { ok, files, exitCode, stderr }.
  */
 export async function luaPeel(inputPath, family) {
+  await probe();
   return withSlot(async () => {
     const dirs = freshDirs();
     const outFile = path.join(dirs.outDir, 'recovered.lua');
     const args = ['lua', 'deobfuscate', inputPath, '--family', family, '--out', outFile,
       '--i-have-authorization', '--force', '--json', '--quiet', '--progress', 'never'];
-    const r = await runEngine(args, { ...dirs, label: `lua peel ${family}` });
+    const r = state.legacy
+      ? await runLegacy(args, dirs)
+      : await runEngine(args, { ...dirs, label: `lua peel ${family}` });
     let files = [];
     try {
       const st = await fsp.stat(outFile).catch(() => null);
@@ -166,12 +229,15 @@ export async function luaPeel(inputPath, family) {
  * PyInstaller, and protector chains stacked on top).
  */
 export async function autoRun(inputPath, { maxDepth = 6 } = {}) {
+  await probe();
   return withSlot(async () => {
     const dirs = freshDirs();
     // IMPORTANT: -o must be the ABSOLUTE out dir — relative paths land in cwd.
     const args = ['auto', inputPath, '-o', dirs.outDir, '--max-depth', String(maxDepth),
       '--capture-stages', '--json', '--quiet', '--progress', 'never'];
-    const r = await runEngine(args, { ...dirs, label: 'auto', timeoutMs: CONFIG.engineTimeoutMs });
+    const r = state.legacy
+      ? await runLegacy(args, dirs)
+      : await runEngine(args, { ...dirs, label: 'auto', timeoutMs: CONFIG.engineTimeoutMs });
     const all = await walkDir(r.outDir);
     const files = pickCodeFiles(all);
     return { ok: r.code === 0 && files.length > 0, files, all, exitCode: r.code, stderr: r.stderr.slice(0, 500), workDir: r.workDir };
@@ -184,6 +250,10 @@ export async function autoRun(inputPath, { maxDepth = 6 } = {}) {
  * v8/v9 builds (users should upload the whole obfuscator output as a zip).
  */
 export async function pyarmorUnpack(inputPath) {
+  await probe();
+  if (state.legacy) {
+    return { ok: false, files: [], exitCode: 2, stderr: 'legacy engine 0.1.0 does not implement pyarmor unpack', workDir: null };
+  }
   return withSlot(async () => {
     const dirs = freshDirs();
     const args = ['pyarmor', 'unpack', inputPath, '-o', dirs.outDir, '--force', '--quiet'];
@@ -204,6 +274,10 @@ export async function pyarmorUnpack(inputPath) {
  * disasm-fallback body when full source recovery is refused (honest output).
  */
 export async function pyDecompile(inputPath) {
+  await probe();
+  if (state.legacy) {
+    return { ok: false, files: [], exitCode: 2, stderr: 'legacy engine 0.1.0 does not implement py decompile', workDir: null };
+  }
   return withSlot(async () => {
     const dirs = freshDirs();
     const args = ['py', 'decompile', inputPath, '-o', dirs.outDir, '--force', '--quiet', '--progress', 'never'];

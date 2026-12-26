@@ -82,6 +82,9 @@ jobs:
           if [ -n "$MAX" ] && [ "$(printf '%s\n' GLIBC_2.35 "$MAX" | sort -V | tail -1)" != "GLIBC_2.35" ]; then
             echo "::error::binary requires $MAX, newer than 2.35"; exit 1
           fi
+      - name: bot adapter test
+        working-directory: ${{ github.workspace }}
+        run: node test/engine-legacy.js
       - name: package
         run: |
           BIN="target/$TARGET/release/bypassx-deobf"
@@ -115,7 +118,7 @@ jobs:
           gh release create "$GITHUB_REF_NAME" dist/bypassx-deobf.gz dist/bypassx-deobf dist/SHA256SUMS \
             --repo "$GITHUB_REPOSITORY" \
             --title "bypassx-deobf $GITHUB_REF_NAME" \
-            --notes "Linux x86_64 (glibc >= 2.35) build of the static deobfuscation engine. Verify with SHA256SUMS."
+            --notes "Linux x86_64 (glibc >= 2.35) build of the repo-owned static Lua/Luau engine (0.1.0). The bot adapter supports generic deobfuscate; pyarmor/py decompile are not available. Verify with SHA256SUMS."
 
   differential:
     name: differential (rewrite vs original, sandboxed Lua)

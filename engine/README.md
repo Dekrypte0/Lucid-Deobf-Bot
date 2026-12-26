@@ -39,11 +39,20 @@ cargo test --locked --all-targets
 cargo build --locked --release --target x86_64-unknown-linux-gnu
 ```
 
+Bot adapter test (after building the engine): `node test/engine-legacy.js`.
+
 The copied `.github/workflows/build-engine.yml` runs formatting, lint, tests,
 a Linux release build, and the differential checks. Pushing `engine-vX.Y.Z`
 triggers a GitHub Release containing `bypassx-deobf.gz`, the uncompressed
 binary, and `SHA256SUMS`. The workflow's Actions artifact is a ZIP wrapper and
 is not itself the executable or the executable's SHA-256.
 
-The bot bridge currently uses a different engine CLI contract; do not set this
-binary as `ENGINE_PATH` until an adapter and compatibility tests are in place.
+## Bot adapter
+
+`src/engine.js` detects version `0.1.x` and translates the bot's
+`lua deobfuscate` / `auto` commands to `deobfuscate <input> --out <file>`.
+It rejects byte-identical outputs as echoes and explicitly fails for
+`pyarmor unpack` / `py decompile` because this build has no such subcommands.
+
+Do not replace this binary with a 0.12.0 build without re-running
+`node test/engine-legacy.js`; that adapter is version-gated.

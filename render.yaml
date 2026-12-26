@@ -46,7 +46,7 @@ services:
       - key: NODE_VERSION
         value: "22"
       - key: ENGINE_URL
-        value: https://github.com/LegendXD221/BypassX-Deobf-Bot/releases/latest/download/bypassx-deobf.gz
+        value: https://github.com/Dekrypte0/Lucid-Deobf-Bot/releases/latest/download/bypassx-deobf.gz
       - key: ENGINE_TIMEOUT_S
         value: "240"
       - key: MAX_UPLOAD_MB
