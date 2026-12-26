@@ -7,4 +7,5 @@ pub mod detect;
 pub mod error;
 pub mod io_guard;
 pub mod lua_rewrite;
+pub mod obfuscators;
 pub mod report;
