@@ -1,40 +1,25 @@
-# BypassX Deobf Bot — production image (Render free tier / any Docker host)
-#
-# Static-analysis only: the bot never executes user samples. The deobf engine
-# is fetched from the repo's GitHub release at build time and verified.
-FROM node:22-slim
+# Compile the repository-owned Rust CLI from the same source revision as the bot.
+FROM rust:1.85-slim AS engine-builder
+WORKDIR /build/engine
+COPY engine/Cargo.toml engine/Cargo.lock ./
+COPY engine/src ./src
+RUN cargo build --locked --release
 
+# Bot runtime and vendored family-specific adapters.
+FROM node:22-slim
 WORKDIR /app
 ENV NODE_ENV=production
 
 COPY package.json package-lock.json ./
-# --ignore-scripts: the fengari patch postinstall needs scripts/, which is
-# COPY'd only in the next layer — it runs explicitly right after the copy.
 RUN npm ci --omit=dev --no-audit --no-fund --ignore-scripts
-
 COPY . .
-
 RUN node scripts/patch-fengari-luau.mjs
-
-# Engine: download precompiled small static binary from the repo release at
-# build time, verify it runs, and point ENGINE_PATH at it (skips boot-time fetch).
-# node:22-slim ships no curl/wget — use node's fetch + zlib.
-RUN node -e "\
-    const fs = require('fs'), zlib = require('zlib');\
-    fetch('https://github.com/Dekrypte0/Lucid-Deobf-Bot/releases/latest/download/bypassx-deobf.gz')\
-      .then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.arrayBuffer(); })\
-      .then(b => new Promise((res, rej) => zlib.gunzip(Buffer.from(b), (e, out) => e ? rej(e) : res(out))))\
-      .then(out => { fs.writeFileSync('/app/bin/bypassx-deobf', out, { mode: 0o755 }); console.log('engine bytes:', out.length); })\
-      .catch(e => { console.error(e); process.exit(1); })" \
-    && chmod 0755 /app/bin/bypassx-deobf \
-    && /app/bin/bypassx-deobf --version
-
+COPY --from=engine-builder /build/engine/target/release/bypassx-deobf /app/bin/bypassx-deobf
+RUN chmod 0755 /app/bin/bypassx-deobf && /app/bin/bypassx-deobf --version
 ENV ENGINE_PATH=/app/bin/bypassx-deobf
 
-# Vendored upstream engines (vendor/external/): Node/Python/Java sources need
-# only their runtime; the .NET binaries are downloaded best-effort from the
-# external-engines-v1 release (build-external-engines.yml).
+# Node/Python/Java family engines are vendored; optional .NET binaries are
+# prepared best-effort by this script and do not block bot startup.
 RUN node bin/prepare-external-engines.js
-
 EXPOSE 3000
-CMD ["node", "src/index.js"]
+CMD ["npm", "start"]

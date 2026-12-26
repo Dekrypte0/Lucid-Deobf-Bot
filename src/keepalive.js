@@ -82,7 +82,7 @@ a{color:#a78bfa}
 <div class="sub">The best Discord deobfuscation bot — static analysis, RCE-protected, pastefy delivery</div>
 <div class="row"><span class="k">Status</span><span class="badge up">healthy</span></div>
 <div class="row"><span class="k">Discord</span>${h.discordReady ? '<span class="badge up">connected</span>' : '<span class="badge down">connecting…</span>'}</div>
-<div class="row"><span class="k">Engine</span>${h.engine.available ? `<span class="badge up">${prettyEngine(h.engine.version) || 'ready'}</span>` : '<span class="badge down">preparing…</span>'}</div>
+<div class="row"><span class="k">Engine</span>${h.engine.available ? `<span class="badge up">${prettyEngine(h.engine.version) || 'ready'}</span>` : '<span class="badge down">unavailable</span>'}</div>
 <div class="row"><span class="k">Version</span><span>v${h.version}</span></div>
 <div class="row"><span class="k">Uptime</span><span>${Math.floor(h.uptimeS / 60)}m ${h.uptimeS % 60}s</span></div>
 <div class="row"><span class="k">Jobs</span><span>${h.jobs.ok} ok / ${h.jobs.fail} failed (total ${h.jobs.total})</span></div>

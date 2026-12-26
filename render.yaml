@@ -14,12 +14,12 @@
 services:
   - type: web
     name: bypassx-deobf-bot
-    runtime: node
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
     plan: free
     region: oregon
-    branch: main
-    buildCommand: npm install
-    startCommand: node bin/prepare-engine.js && node bin/prepare-external-engines.js && node src/index.js
+    branch: arena/66c4c411-lucid-deobf-bot
     healthCheckPath: /health
     autoDeploy: true
     envVars:
@@ -45,8 +45,8 @@ services:
         value: "."
       - key: NODE_VERSION
         value: "22"
-      - key: ENGINE_URL
-        value: https://github.com/Dekrypte0/Lucid-Deobf-Bot/releases/latest/download/bypassx-deobf.gz
+      - key: ENGINE_PATH
+        value: /app/bin/bypassx-deobf
       - key: ENGINE_TIMEOUT_S
         value: "240"
       - key: MAX_UPLOAD_MB

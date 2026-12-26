@@ -15,6 +15,7 @@
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { CONFIG, ensureVarDir } from './config.js';
 import { logger } from './logger.js';
 import { spawnHardened } from './security.js';
@@ -47,8 +48,16 @@ function isLegacyVersion(version) {
 }
 
 export function enginePath() {
-  if (CONFIG.enginePath) return CONFIG.enginePath;
-  return path.join(CONFIG.varDir, 'engine', 'bypassx-deobf');
+  const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const candidates = [
+    CONFIG.enginePath,
+    path.join(CONFIG.varDir, 'engine', 'bypassx-deobf'),
+    path.join(root, 'bin', 'bypassx-deobf'),
+    path.join(root, 'engine', 'target', 'release', 'bypassx-deobf'),
+  ].filter(Boolean);
+  return candidates.find((candidate) => {
+    try { fs.accessSync(candidate, fs.constants.X_OK); return true; } catch { return false; }
+  }) || candidates[0];
 }
 
 /** Probe the engine once; returns { available, version }. Re-probes while the
