@@ -1,0 +1,125 @@
+{
+  "description": "Third-party Lua samples from MIT-licensed public repos, copied unmodified. Each file is pinned by repo commit and SHA-256. 'differential' says whether the sandboxed runner can execute the file (fengari = Lua 5.3 in JS, no OS/IO, with 5.1 shims for bit32/getfenv).",
+  "samples": [
+    {
+      "id": "synthetic-escapes",
+      "file": "synthetic-escapes.lua",
+      "role": "synthetic",
+      "source": {
+        "repo": "Dekrypte0/BypassX-Deobf-Bot",
+        "path": "engine/tests/fixtures/escaped_hello.lua",
+        "commit": "this repository (MIT)"
+      },
+      "license": "MIT",
+      "sha256": "2f1a24d1006e",
+      "detect_primary": null,
+      "differential": "runnable",
+      "notes": "Written for this repo. Exercises decimal/hex escapes and string.char folding, so the differential check is meaningful for the rewriter."
+    },
+    {
+      "id": "synthetic-algorithms",
+      "file": "synthetic-algorithms.lua",
+      "role": "synthetic",
+      "source": {
+        "repo": "Dekrypte0/BypassX-Deobf-Bot",
+        "path": "engine/tests/corpus/synthetic-algorithms.lua",
+        "commit": "this repository (MIT)"
+      },
+      "license": "MIT",
+      "sha256": "f1281ae17a44",
+      "detect_primary": null,
+      "differential": "runnable",
+      "notes": "Authored for this repo. string.char in expression and method-call positions, escape forms (\\\\9, \\\\10, \\\\34, \\\\92, \\\\u{}, \\\\x, \\\\z continuation). Expected output is produced by the sandbox runner and checked by differential."
+    },
+    {
+      "id": "77f-hello-src",
+      "file": "77f-hello-src.lua",
+      "role": "ground-truth",
+      "source": {
+        "repo": "Bytecoded1337/77fuscatorDeobfuscator",
+        "path": "tests/hello.lua",
+        "commit": "57042ff5f134f44a162b6b60570b4815b70ef8d2"
+      },
+      "license": "MIT",
+      "sha256": "c756c10bf7d3",
+      "detect_primary": "77fuscator",
+      "differential": "runnable",
+      "notes": "Plain source. Its text contains the word 77fuscator, so marker detection reports it. That is a known false-positive pattern of marker detection."
+    },
+    {
+      "id": "77f-bench-src",
+      "file": "77f-bench-src.lua",
+      "role": "ground-truth",
+      "source": {
+        "repo": "Bytecoded1337/77fuscatorDeobfuscator",
+        "path": "tests/benchmark.lua",
+        "commit": "57042ff5f134f44a162b6b60570b4815b70ef8d2"
+      },
+      "license": "MIT",
+      "sha256": "1ce1577b7c6e",
+      "detect_primary": "77fuscator",
+      "differential": "runnable",
+      "notes": "Plain source used as the ground truth for the benchmark obfuscated file. Its text contains the word 77fuscator, so marker detection reports it (known false-positive pattern)."
+    },
+    {
+      "id": "77f-hello-obf",
+      "file": "77f-hello-obf.lua",
+      "role": "obfuscated",
+      "source": {
+        "repo": "Bytecoded1337/77fuscatorDeobfuscator",
+        "path": "tests/hello-obfuscated.lua",
+        "commit": "57042ff5f134f44a162b6b60570b4815b70ef8d2"
+      },
+      "license": "MIT",
+      "sha256": "edec47dee646",
+      "detect_primary": "77fuscator",
+      "differential": "not_runnable_in_sandbox",
+      "notes": "77fuscator 0.6.1 EARLY BUILD: control-flow-flattened VM with bit32 and getfenv. Its environment setup fails in the sandbox runner, so there is no differential result yet. Expected recovery: the hello.lua output."
+    },
+    {
+      "id": "77f-bench-obf",
+      "file": "77f-bench-obf.lua",
+      "role": "obfuscated",
+      "source": {
+        "repo": "Bytecoded1337/77fuscatorDeobfuscator",
+        "path": "tests/benchmark-obfuscated.lua",
+        "commit": "57042ff5f134f44a162b6b60570b4815b70ef8d2"
+      },
+      "license": "MIT",
+      "sha256": "a0355d884520",
+      "detect_primary": "77fuscator",
+      "differential": "not_runnable_in_sandbox",
+      "notes": "Same 77fuscator build as the hello sample, with the benchmark source. Not runnable in the sandbox yet."
+    },
+    {
+      "id": "ironveil-obf",
+      "file": "ironveil-obf.lua",
+      "role": "obfuscated",
+      "source": {
+        "repo": "prostone55/Ironveil-Deobfuscator-V1",
+        "path": "Samples/obf.lua",
+        "commit": "64b27cfd0cb80919ccefdc8a2e61d6f7d742fb5a"
+      },
+      "license": "MIT",
+      "sha256": "43a96f6079d9",
+      "detect_primary": "ironveil",
+      "differential": "not_runnable_in_sandbox",
+      "notes": "Ironveil v1: table-driven VM with CRLF line endings. It uses debug, getfenv and rawget, and exceeds the instruction budget in the sandbox."
+    },
+    {
+      "id": "ironveil-deobf-reference",
+      "file": "ironveil-deobf-reference.lua",
+      "role": "reference-output",
+      "source": {
+        "repo": "prostone55/Ironveil-Deobfuscator-V1",
+        "path": "Samples/deobfuscated.lua",
+        "commit": "64b27cfd0cb80919ccefdc8a2e61d6f7d742fb5a"
+      },
+      "license": "MIT",
+      "sha256": "b93af1595992",
+      "detect_primary": null,
+      "differential": "n/a",
+      "notes": "Output of another tool. It is NOT verified to be equivalent to ironveil-obf.lua, so it is only a reference for readability and is not used as ground truth."
+    }
+  ]
+}

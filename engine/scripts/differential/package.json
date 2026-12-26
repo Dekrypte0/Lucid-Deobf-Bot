@@ -1,0 +1,10 @@
+{
+  "name": "bypassx-differential",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Semantic check for engine rewrites: run original and rewritten Lua in a sandboxed VM and compare output.",
+  "license": "MIT",
+  "dependencies": {
+    "fengari": "0.1.4"
+  }
+}
