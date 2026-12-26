@@ -880,7 +880,7 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
             try {
               const { captureLuraph15 } = await import('./luau-capture.js');
               const { devirtFromCapture } = await import('./luraph15-devirt.js');
-              const luauBin = path.join(path.dirname(new URL(import.meta.url).pathname), '..', 'bin', 'luau');
+              const luauBin = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'luau');
               const cap = await captureLuraph15(buffer.toString('utf8'), {
                 luauBin,
                 timeoutMs: Math.min(CONFIG.engineTimeoutMs, 150_000),

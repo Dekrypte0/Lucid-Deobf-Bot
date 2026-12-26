@@ -4,8 +4,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 
-const ROOT = path.dirname(path.dirname(new URL(import.meta.url).pathname).replace(/^\/([A-Za-z]:)/, '$1'));
+const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 export const VENDOR_ROOT = path.join(ROOT, 'vendor');
 export const LUAU_BIN_DIR = path.join(VENDOR_ROOT, 'luraph-v15', 'bin');
 

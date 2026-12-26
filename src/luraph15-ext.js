@@ -25,11 +25,12 @@ import path from 'node:path';
 import os from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
 import { spawnHardened } from './security.js';
 import { verifyCode } from './validate.js';
 import { logger } from './logger.js';
 
-const VENDOR_DIR = path.join(path.dirname(new URL(import.meta.url).pathname), '..', 'vendor', 'luraph-v15');
+const VENDOR_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'vendor', 'luraph-v15');
 const DEOB_JS = path.join(VENDOR_DIR, 'deob.js');
 
 let _probe = null;

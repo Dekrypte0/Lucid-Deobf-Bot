@@ -29,12 +29,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
 import { spawnHardened } from './security.js';
 import { verifyCode } from './validate.js';
 import { logger } from './logger.js';
 import { liftVmProgram, verifyLift } from './luraph14-lift.js';
 
-const VENDOR_DIR = path.join(path.dirname(new URL(import.meta.url).pathname), '..', 'vendor', 'luraph-v15');
+const VENDOR_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'vendor', 'luraph-v15');
 const LUAAU_BIN = path.join(VENDOR_DIR, 'bin', 'luau');
 
 const require = createRequire(import.meta.url);
