@@ -119,6 +119,18 @@ export const SERVICE_COMMANDS = [
     serviceId: 'luast',
   },
   {
+    cmd: 'xh', name: 'Xhider',
+    blurb: 'Xhider static devirtualizer (.NET 8)',
+    slash: 'Deobfuscate Xhider files or URLs',
+    serviceId: 'xhider',
+  },
+  {
+    cmd: 'obfio', name: 'obfuscator.io',
+    blurb: 'obfuscator.io static deobfuscator (JS)',
+    slash: 'Deobfuscate obfuscator.io JavaScript files or URLs',
+    serviceId: 'obfuscator_io',
+  },
+  {
     cmd: 'prostone', name: 'Prostone',
     blurb: 'Prostone Deobfuscator — vendored AST+VM pipeline, v2.24.0 port',
     slash: 'Prostone Deobfuscator — any Prostone file/URL',

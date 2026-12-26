@@ -12,7 +12,7 @@
  * that shape).
  */
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import assert from 'node:assert/strict';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -27,10 +27,10 @@ function check(name, fn) {
     .catch((e) => { fail += 1; console.error(`  FAIL ${name}: ${e.message}`); });
 }
 
-const cmd = (await import(path.join(root, 'src', 'commands', 'setprefix.js'))).default;
-const { CONFIG } = await import(path.join(root, 'src', 'config.js'));
-const { finalizeReadable } = await import(path.join(root, 'src', 'finalize.js'));
-const { toSlashJson } = await import(path.join(root, 'src', 'commands-index.js'));
+const cmd = (await import(pathToFileURL(path.join(root, 'src', 'commands', 'setprefix.js')).href)).default;
+const { CONFIG } = await import(pathToFileURL(path.join(root, 'src', 'config.js')).href);
+const { finalizeReadable } = await import(pathToFileURL(path.join(root, 'src', 'finalize.js')).href);
+const { toSlashJson } = await import(pathToFileURL(path.join(root, 'src', 'commands-index.js')).href);
 
 const replies = [];
 const makeCtx = (arg, opts = {}) => {
@@ -77,7 +77,7 @@ await check('refuses to run outside a server (DM guard)', async () => {
 });
 
 await check('db-unavailable path replies with the fallback card (prefix arg + reset)', async () => {
-  const db = await import(path.join(root, 'src', 'db.js'));
+  const db = await import(pathToFileURL(path.join(root, 'src', 'db.js')).href);
   assert.equal(typeof db.setGuildSettings, 'function');
   const url = process.env.DATABASE_URL;
   delete process.env.DATABASE_URL;

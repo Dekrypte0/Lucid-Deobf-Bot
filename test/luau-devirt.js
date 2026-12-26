@@ -4,7 +4,7 @@
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import assert from 'node:assert';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -26,7 +26,7 @@ test('luau runtime bundled and executable', () => {
 
 test('buildInstrumented: VM head found, decrypt sites + checkpoints injected, compiles', async () => {
   if (!fs.existsSync(sample)) this.skip();
-  const { buildInstrumented } = await import(path.join(root, 'src', 'luau-capture.js'));
+  const { buildInstrumented } = await import(pathToFileURL(path.join(root, 'src', 'luau-capture.js')).href);
   const text = fs.readFileSync(sample, 'utf8');
   const built = buildInstrumented(text, { maxSteps: 200_000, maxCaps: 20, capEvery: 4096 });
   assert.ok(built, 'instrumentation not built');
@@ -43,7 +43,7 @@ test('buildInstrumented: VM head found, decrypt sites + checkpoints injected, co
 
 test('captureLuraph15: real run produces decrypt events + checkpoints', async () => {
   if (!fs.existsSync(sample)) this.skip();
-  const { captureLuraph15 } = await import(path.join(root, 'src', 'luau-capture.js'));
+  const { captureLuraph15 } = await import(pathToFileURL(path.join(root, 'src', 'luau-capture.js')).href);
   const text = fs.readFileSync(sample, 'utf8');
   const cap = await captureLuraph15(text, { luauBin, timeoutMs: 120_000, maxSteps: 1_500_000 });
   assert.equal(cap.ok, true, cap.error || 'capture failed');
@@ -54,8 +54,8 @@ test('captureLuraph15: real run produces decrypt events + checkpoints', async ()
 
 test('devirtFromCapture: replay decrypts → decrypted stream + disassembly', async () => {
   if (!fs.existsSync(sample)) this.skip();
-  const { captureLuraph15 } = await import(path.join(root, 'src', 'luau-capture.js'));
-  const { devirtFromCapture } = await import(path.join(root, 'src', 'luraph15-devirt.js'));
+  const { captureLuraph15 } = await import(pathToFileURL(path.join(root, 'src', 'luau-capture.js')).href);
+  const { devirtFromCapture } = await import(pathToFileURL(path.join(root, 'src', 'luraph15-devirt.js')).href);
   const text = fs.readFileSync(sample, 'utf8');
   const cap = await captureLuraph15(text, { luauBin, timeoutMs: 120_000, maxSteps: 1_500_000 });
   const r = devirtFromCapture(cap, { detectedName: 'Luraph', version: 'v15.1' });

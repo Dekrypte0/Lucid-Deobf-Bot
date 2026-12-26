@@ -10,7 +10,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import assert from 'node:assert';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -22,7 +22,7 @@ const tests = [];
 const test = (name, fn) => tests.push({ name, fn });
 
 test('probeExtEngine: vendor tree + binaries + python3', async () => {
-  const { probeExtEngine } = await import(path.join(root, 'src', 'luraph15-ext.js'));
+  const { probeExtEngine } = await import(pathToFileURL(path.join(root, 'src', 'luraph15-ext.js')).href);
   const p = probeExtEngine();
   assert.equal(p.available, true, `engine unavailable: ${p.reason}`);
   assert.ok(fs.existsSync(path.join(root, 'vendor', 'luraph-v15', 'LICENSE')), 'vendor LICENSE missing');
@@ -30,7 +30,7 @@ test('probeExtEngine: vendor tree + binaries + python3', async () => {
 
 test('runExtDeobf: closure-maker v15 sample → full source', async () => {
   if (!fs.existsSync(sample)) this.skip();
-  const { runExtDeobf } = await import(path.join(root, 'src', 'luraph15-ext.js'));
+  const { runExtDeobf } = await import(pathToFileURL(path.join(root, 'src', 'luraph15-ext.js')).href);
   const text = fs.readFileSync(sample, 'utf8');
   const r = await runExtDeobf(text, { timeoutMs: 150_000, version: 'v15' });
   assert.ok(r, 'ext engine returned null on a known-good sample');
@@ -41,7 +41,7 @@ test('runExtDeobf: closure-maker v15 sample → full source', async () => {
 
 test('runExtDeobf: hybrid CPS-loader v15.1 fixture → source via trace recovery', async () => {
   if (!fs.existsSync(hybrid)) this.skip();
-  const { runExtDeobf } = await import(path.join(root, 'src', 'luraph15-ext.js'));
+  const { runExtDeobf } = await import(pathToFileURL(path.join(root, 'src', 'luraph15-ext.js')).href);
   const text = fs.readFileSync(hybrid, 'utf8');
   const t0 = Date.now();
   const r = await runExtDeobf(text, { timeoutMs: 60_000, version: 'v15.1' });

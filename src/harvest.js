@@ -7,12 +7,12 @@
  * Luraph v15.x payloads, …): the VM's init-time string decryption is captured
  * without executing anything outside the jail.
  */
+import { fileURLToPath } from 'node:url';
 import { spawnHardened } from './security.js';
 import { logger } from './logger.js';
 import { hasLua53, runLua53Jailed } from './lua53-runner.js';
 
-const workerPath = new URL('./harvester-worker.js', import.meta.url)
-  .pathname.replace(/^\/([A-Za-z]:)/, '$1');
+const workerPath = fileURLToPath(new URL('./harvester-worker.js', import.meta.url));
 
 /**
  * @returns {Promise<{ok:boolean, ran?:boolean, strings?:string[], chunks?:string[],
@@ -67,8 +67,7 @@ export async function harvestConstants(inputPath, { timeoutMs = 120_000, budget 
   }
 }
 
-const liftWorkerPath = new URL('./vm-lift-worker.js', import.meta.url)
-  .pathname.replace(/^\/([A-Za-z]:)/, '$1');
+const liftWorkerPath = fileURLToPath(new URL('./vm-lift-worker.js', import.meta.url));
 
 /**
  * VM lifter: jailed run that captures the obfuscator's own VM state

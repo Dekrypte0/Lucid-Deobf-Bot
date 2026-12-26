@@ -14,13 +14,13 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import assert from 'node:assert/strict';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.join(here, '..');
-const { runLuraph14Devirt, probeLuraph14 } = await import(path.join(root, 'src', 'luraph14.js'));
-const { deobfuscate } = await import(path.join(root, 'src', 'pipeline.js'));
+const { runLuraph14Devirt, probeLuraph14 } = await import(pathToFileURL(path.join(root, 'src', 'luraph14.js')).href);
+const { deobfuscate } = await import(pathToFileURL(path.join(root, 'src', 'pipeline.js')).href);
 
 const SAMPLE = path.join(root, 'test', 'fixtures', 'tokrascript-6961824067-sample.luau');
 let pass = 0;

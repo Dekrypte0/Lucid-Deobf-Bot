@@ -2,7 +2,7 @@
  * Per-service deobfuscation commands — every supported obfuscator gets its
  * own prefix + slash command that FORCES the pipeline onto that family:
  *
- *   .prom .ms3 .ms2 .lph .clyde .psu .ib2 .hcs .lo .mv .iv .77 .goofy .luast
+ *   .prom .ms3 .ms2 .lph .clyde .psu .ib2 .hcs .lo .mv .iv .77 .goofy .xh .obfio .luast .prostone
  *
  * (.l — Environment Logger — is a separate dumper command, src/commands/logger.js)
  *

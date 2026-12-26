@@ -8,7 +8,7 @@
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import assert from 'node:assert';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -52,8 +52,8 @@ test('lift worker: if-chain fixture → same quality (Luraph-style dispatch)', (
 });
 
 test('liftFromHarvest: table-dispatch → 10/10 classified, verified, constants inlined', async () => {
-  const { liftFromHarvest } = await import(path.join(root, 'src', 'vm-lift.js'));
-  const { verifyCode } = await import(path.join(root, 'src', 'validate.js'));
+  const { liftFromHarvest } = await import(pathToFileURL(path.join(root, 'src', 'vm-lift.js')).href);
+  const { verifyCode } = await import(pathToFileURL(path.join(root, 'src', 'validate.js')).href);
   const d = runWorker(path.join(root, 'test', 'fixtures', 'vm-table-dispatch.lua'));
   const r = liftFromHarvest(d.lift, { detectedName: 'MoonSec V3 (fixture)', version: 'escrow' });
   assert.equal(r.ok, true, r.note);
@@ -74,8 +74,8 @@ test('liftFromHarvest: table-dispatch → 10/10 classified, verified, constants 
 });
 
 test('liftFromHarvest: CHECK*-lite branch comments on the devirt output (v2.13.0)', async () => {
-  const { liftFromHarvest } = await import(path.join(root, 'src', 'vm-lift.js'));
-  const { verifyCode } = await import(path.join(root, 'src', 'validate.js'));
+  const { liftFromHarvest } = await import(pathToFileURL(path.join(root, 'src', 'vm-lift.js')).href);
+  const { verifyCode } = await import(pathToFileURL(path.join(root, 'src', 'validate.js')).href);
   const d = runWorker(path.join(root, 'test', 'fixtures', 'vm-table-dispatch.lua'));
   const r = liftFromHarvest(d.lift, { detectedName: 'MoonSec V3 (fixture)', version: 'escrow' });
   assert.equal(r.ok, true, r.note);
@@ -93,8 +93,8 @@ test('liftFromHarvest: CHECK*-lite branch comments on the devirt output (v2.13.0
 });
 
 test('liftFromHarvest: JMP opcodes emit real edges, not (unclassified) (v2.13.0 fix)', async () => {
-  const { liftFromHarvest } = await import(path.join(root, 'src', 'vm-lift.js'));
-  const { verifyCode } = await import(path.join(root, 'src', 'validate.js'));
+  const { liftFromHarvest } = await import(pathToFileURL(path.join(root, 'src', 'vm-lift.js')).href);
+  const { verifyCode } = await import(pathToFileURL(path.join(root, 'src', 'validate.js')).href);
   // synthetic capture: op 1 = LOADK (CR1 + SW2), op 2 = JMP (PC reads 5 → 8 → 11 = delta 3)
   const lift = {
     snap: { mode: 'rows', rows: 4, opids: [1, 2], instrs: [[1, 1], [2, 1], [1, 2], [2, 1]], consts: ['print'] },
@@ -114,8 +114,8 @@ test('liftFromHarvest: JMP opcodes emit real edges, not (unclassified) (v2.13.0 
 });
 
 test('liftFromHarvest: if-chain → verified transpile (Luraph-style shape)', async () => {
-  const { liftFromHarvest } = await import(path.join(root, 'src', 'vm-lift.js'));
-  const { verifyCode } = await import(path.join(root, 'src', 'validate.js'));
+  const { liftFromHarvest } = await import(pathToFileURL(path.join(root, 'src', 'vm-lift.js')).href);
+  const { verifyCode } = await import(pathToFileURL(path.join(root, 'src', 'validate.js')).href);
   const d = runWorker(path.join(root, 'test', 'fixtures', 'vm-ifchain.lua'));
   const r = liftFromHarvest(d.lift, { detectedName: 'Luraph (fixture)', version: 'v15.1-shape' });
   assert.equal(r.ok, true, r.note);
@@ -127,8 +127,8 @@ test('liftFromHarvest: if-chain → verified transpile (Luraph-style shape)', as
 });
 
 test('liftFromHarvest: structured blocks — linear run advances with absolute target (v2.14.0)', async () => {
-  const { liftFromHarvest } = await import(path.join(root, 'src', 'vm-lift.js'));
-  const { verifyCode } = await import(path.join(root, 'src', 'validate.js'));
+  const { liftFromHarvest } = await import(pathToFileURL(path.join(root, 'src', 'vm-lift.js')).href);
+  const { verifyCode } = await import(pathToFileURL(path.join(root, 'src', 'validate.js')).href);
   // op1 = LOADK, op2 = JMP(delta 2): pcs 0-1 linear, pc2 jumps over pc3 to pc4,
   // pc3 runs linearly then falls into pc4, pc4 jumps off-program.
   const lift = {
@@ -152,8 +152,8 @@ test('liftFromHarvest: structured blocks — linear run advances with absolute t
 });
 
 test('liftFromHarvest: branch-free program decompiles to pure linear Lua (v2.14.0)', async () => {
-  const { liftFromHarvest } = await import(path.join(root, 'src', 'vm-lift.js'));
-  const { verifyCode } = await import(path.join(root, 'src', 'validate.js'));
+  const { liftFromHarvest } = await import(pathToFileURL(path.join(root, 'src', 'vm-lift.js')).href);
+  const { verifyCode } = await import(pathToFileURL(path.join(root, 'src', 'validate.js')).href);
   const lift = {
     snap: { mode: 'rows', rows: 4, opids: [1, 3],
       instrs: [[1, 1, 1], [3, 2], [1, 2, 2], [1, 3, 3]],
@@ -176,7 +176,7 @@ test('liftFromHarvest: branch-free program decompiles to pure linear Lua (v2.14.
 
 test('jail prelude: Luau buffer library available (Luraph v15.1 loaders bind it)', async () => {
   const fengari = (await import('fengari')).default;
-  const jail = await import(path.join(root, 'src', 'jail-prelude.js'));
+  const jail = await import(pathToFileURL(path.join(root, 'src', 'jail-prelude.js')).href);
   const { lua, lauxlib, lualib, to_luastring, to_jsstring } = fengari;
   const L = lauxlib.luaL_newstate();
   lualib.luaL_openlibs(L);

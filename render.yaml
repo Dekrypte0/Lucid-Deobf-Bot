@@ -19,7 +19,7 @@ services:
     region: oregon
     branch: main
     buildCommand: npm install
-    startCommand: node bin/prepare-engine.js && node src/index.js
+    startCommand: node bin/prepare-engine.js && node bin/prepare-external-engines.js && node src/index.js
     healthCheckPath: /health
     autoDeploy: true
     envVars:

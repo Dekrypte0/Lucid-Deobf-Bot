@@ -16,7 +16,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import assert from 'node:assert';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -25,7 +25,7 @@ const root = path.resolve(here, '..');
 const {
   CATALOG, CATALOG_SIZE, FAMILIES, matchCatalog, isExecutorGated,
   neutralize, harden, executorLadder, audit, EXECUTOR_IDENTITIES, defuseSummary, brief,
-} = await import(path.join(root, 'src/antitamper/index.js'));
+} = await import(pathToFileURL(path.join(root, 'src/antitamper/index.js')).href);
 
 // ---- runner ---------------------------------------------------------------------
 const tests = [];

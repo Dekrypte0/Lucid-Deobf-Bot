@@ -11,7 +11,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import assert from 'node:assert';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -23,9 +23,9 @@ const test = (name, optsOrFn, maybeFn) => {
   tests.push({ name, fn });
 };
 
-const { residualObfuscation, detectLayers, stackSummary, peelSummary } = await import(path.join(root, 'src', 'layers.js'));
-const { makeReadableLua, makeReadableJs, readabilityScore } = await import(path.join(root, 'src', 'readable.js'));
-const { verifyCode } = await import(path.join(root, 'src', 'validate.js'));
+const { residualObfuscation, detectLayers, stackSummary, peelSummary } = await import(pathToFileURL(path.join(root, 'src', 'layers.js')).href);
+const { makeReadableLua, makeReadableJs, readabilityScore } = await import(pathToFileURL(path.join(root, 'src', 'readable.js')).href);
+const { verifyCode } = await import(pathToFileURL(path.join(root, 'src', 'validate.js')).href);
 
 // ---- 1. residual obfuscation ---------------------------------------------------
 
@@ -185,7 +185,7 @@ test('peel loop e2e: 2-layer runtime-loader stack → plain source + layer stack
   const layer1 = numericLoader(layer2);
   assert.equal(verifyCode(layer1, { lang: 'lua' }).status, 'verified', 'fixture must be valid Lua');
 
-  const { deobfuscate } = await import(path.join(root, 'src', 'pipeline.js'));
+  const { deobfuscate } = await import(pathToFileURL(path.join(root, 'src', 'pipeline.js')).href);
   const result = await deobfuscate({ buffer: Buffer.from(layer1, 'utf8'), filename: 'two-layer.lua' });
 
   assert.equal(result.ok, true, 'pipeline must never fail');
@@ -201,7 +201,7 @@ test('peel loop e2e: 2-layer runtime-loader stack → plain source + layer stack
 
 test('peel loop e2e: plain script finishes in ONE pass with clean residual', { timeoutMs: 120_000 }, async () => {
   const src = 'local greet = "hi"\nprint(greet .. " there")\n';
-  const { deobfuscate } = await import(path.join(root, 'src', 'pipeline.js'));
+  const { deobfuscate } = await import(pathToFileURL(path.join(root, 'src', 'pipeline.js')).href);
   const result = await deobfuscate({ buffer: Buffer.from(src, 'utf8'), filename: 'plain.lua' });
   assert.equal(result.ok, true);
   assert.equal(result.layers.length, 1, 'single pass for plain code');

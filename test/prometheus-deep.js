@@ -11,7 +11,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import assert from 'node:assert';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -21,8 +21,8 @@ const tests = [];
 const test = (name, fn) => tests.push({ name, fn });
 
 test('prometheusDeepPass: real Weak-preset build → scaffolding undone, strings inlined, verified', async () => {
-  const { prometheusDeepPass } = await import(path.join(root, 'src', 'prometheus-deep.js'));
-  const { verifyCode } = await import(path.join(root, 'src', 'validate.js'));
+  const { prometheusDeepPass } = await import(pathToFileURL(path.join(root, 'src', 'prometheus-deep.js')).href);
+  const { verifyCode } = await import(pathToFileURL(path.join(root, 'src', 'validate.js')).href);
   const buf = fs.readFileSync(path.join(root, 'test', 'fixtures', 'prometheus-weak-obf.lua'));
   const r = await prometheusDeepPass(buf);
   assert.ok(r, 'pass returned null — shape not matched');
@@ -42,7 +42,7 @@ test('prometheusDeepPass: real Weak-preset build → scaffolding undone, strings
 });
 
 test('prometheusDeepPass: clean miss on non-matching shapes (never throws, never mangles)', async () => {
-  const { prometheusDeepPass } = await import(path.join(root, 'src', 'prometheus-deep.js'));
+  const { prometheusDeepPass } = await import(pathToFileURL(path.join(root, 'src', 'prometheus-deep.js')).href);
   const plain = Buffer.from('local x = 1\nprint(x)\n');
   assert.equal(await prometheusDeepPass(plain), null);
   assert.equal(await prometheusDeepPass(Buffer.alloc(0)), null);
@@ -51,7 +51,7 @@ test('prometheusDeepPass: clean miss on non-matching shapes (never throws, never
 });
 
 test('prometheusDeepPass: destructive-input safety — output parses even under fuzzed wrapper shapes', async () => {
-  const { prometheusDeepPass } = await import(path.join(root, 'src', 'prometheus-deep.js'));
+  const { prometheusDeepPass } = await import(pathToFileURL(path.join(root, 'src', 'prometheus-deep.js')).href);
   // a wrapper with a string table + ipairs loop but NO accessor/decoder → must miss, not emit
   const half = Buffer.from(`return (function(...)
   local U = {"a", "b", "c"}
@@ -68,7 +68,7 @@ end)(...)`);
 
 test('pipeline wiring: prom-deep stage runs before the engine peel for the prometheus family', async () => {
   // route-level check without Discord: run the real pipeline on the fixture
-  const { deobfuscate } = await import(path.join(root, 'src', 'pipeline.js'));
+  const { deobfuscate } = await import(pathToFileURL(path.join(root, 'src', 'pipeline.js')).href);
   const buffer = fs.readFileSync(path.join(root, 'test', 'fixtures', 'prometheus-weak-obf.lua'));
   const res = await deobfuscate({ buffer, filename: 'prometheus-weak-obf.lua' });
   assert.equal(res.ok, true, `pipeline failed: ${res.error || 'unknown'}`);

@@ -3,8 +3,9 @@
  */
 import path from 'node:path';
 import fs from 'node:fs';
+import { fileURLToPath } from 'node:url';
 
-const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), '..');
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 function num(name, def) {
   const v = Number.parseInt(process.env[name] ?? '', 10);
@@ -22,6 +23,11 @@ export const CONFIG = {
 
   engineUrl: process.env.ENGINE_URL || 'https://github.com/LegendXD221/BypassX-Deobf-Bot/releases/latest/download/bypassx-deobf.gz',
   enginePath: process.env.ENGINE_PATH || '',
+  externalEnginesUrl: process.env.EXTERNAL_ENGINES_URL || 'https://github.com/Dekrypte0/Lucid-Deobf-Bot/releases/download/external-engines-v1/external-engines.tar.gz',
+  externalBinDir: process.env.EXTERNAL_BIN_DIR || '',
+  // Upstream MoonVeil 1.4.5 / GoofyScator probe the VM through a Lua/Luau
+  // interpreter. Off by default to keep the bot's static-only guarantee.
+  externalDynamic: /^(?:1|true|yes)$/i.test(process.env.EXTERNAL_DYNAMIC || ''),
   githubToken: process.env.GITHUB_TOKEN || '',
   varDir: path.join(repoRoot, 'var'),
 

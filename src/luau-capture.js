@@ -23,13 +23,14 @@ import fsp from 'node:fs/promises';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import { fileURLToPath } from 'node:url';
 import { spawnHardened } from './security.js';
 import { logger } from './logger.js';
 
 const HEAD_MARKER = 'local v=k[I];';
 
 function findPreludePath() {
-  return new URL('./luau-prelude-runtime.lua', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1');
+  return fileURLToPath(new URL('./luau-prelude-runtime.lua', import.meta.url));
 }
 
 /** Locate the inner-VM loop head; null if the shape is absent. */

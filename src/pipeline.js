@@ -9,6 +9,7 @@ import fsp from 'node:fs/promises';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { CONFIG, ensureVarDir } from './config.js';
 import { logger } from './logger.js';
 import { detectService, guessLanguage } from './detect.js';
@@ -30,6 +31,9 @@ import { staticPeel } from './static-peel.js';
 // v2.24.0: vendored OmniDBF family lifters (Clyde / LuaObf / Prostone /
 // IronVeil / MoonVeil-static) — sandboxed worker bridge, see src/ported.js.
 import { runPorted, portedFamilyFor, PORTED_FIRST } from './ported.js';
+// v2.26.0: vendored upstream deobfuscator engines (vendor/external/),
+// hardened child bridge — see src/external-engines.js.
+import { runExternal, externalEngineFor, EXTERNAL_FIRST } from './external-engines.js';
 import { liftFromHarvest } from './vm-lift.js';
 import { jteDecompile, isLuauBytecode, isLuaBytecode, jteBinaryPresent } from './jte-lift.js';
 import { residualObfuscation, detectLayers, peelSummary } from './layers.js';
@@ -343,6 +347,7 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
 
       let outcome = null;
       let portedMissNote = null; // v2.24.0: stub/miss message from the vendored lifter
+      let externalMissNote = null; // v2.26.0: upstream engine unavailable/diagnostic
       const route = pickRoute(detected, lang, buffer);
       stage('detect', `${detected.name} ${detected.version || ''} (${detected.confidence}%) → route ${route}${forcedSvc ? ` [forced via .${forced.tag}]` : ''}`);
 
@@ -414,12 +419,17 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
 
       if (route === 'pyarmor') outcome = await runPyarmorRoute(inputPath, detected, stage, buffer);
       else if (route === 'webcrack') outcome = await runWebcrackRoute(inputPath, buffer, stage);
+      else if (route === 'external') outcome = await runExternalRoute(inputPath, detected, stage, buffer.length);
       else if (route === 'ported') outcome = await runPortedRoute(inputPath, detected, stage, buffer.length);
       else if (route === 'lua-engine') outcome = await runLuaEngineRoute(inputPath, detected, stage, buffer.length);
       else outcome = await runAutoRoute(inputPath, detected, stage, buffer.length);
-      // Preserve the ported lifter's miss note (stub messages etc.) — the
-      // fallback tiers below replace `outcome`, so it rides separately.
+      // Preserve lifter miss notes (stub messages etc.) — the fallback tiers
+      // below replace `outcome`, so they ride separately.
       if (route === 'ported' && !outcome.ok && outcome.portedNote) portedMissNote = outcome.portedNote;
+      if (route === 'external' && !outcome.ok && outcome.portedNote) {
+        portedMissNote = outcome.portedNote;
+        if (!externalMissNote && /not prepared|disabled|not on PATH/i.test(outcome.portedNote)) externalMissNote = outcome.portedNote;
+      }
 
       if (!outcome.ok) {
         // Last resort: opposite toolchain — engine auto for JS-looking input
@@ -453,6 +463,10 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
         if (h) return h;
         // v2.24.0: vendored OmniDBF static lifter (MoonVeil envelope peel and
         // any non-PORTED_FIRST family). Skip if route === 'ported' already ran it.
+        if (route !== 'external') {
+          const efb = await tryExternal(inputPath, detected, stage, stages, t0, buffer, lang);
+          if (efb) return efb;
+        }
         if (route !== 'ported') {
           const pfb = await tryPorted(inputPath, detected, stage, stages, t0, buffer, lang);
           if (pfb) return pfb;
@@ -487,7 +501,7 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
         const peeled = staticPeel(buffer, {
           detected,
           lang,
-          note: portedMissNote || outcome.note || familyWallNote(detected),
+          note: externalMissNote || portedMissNote || outcome.note || familyWallNote(detected),
         });
         stage('static-peel:hit', `${peeled.recoveredSize} bytes — ${peeled.how}`);
         return {
@@ -566,6 +580,11 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
         stage('passthrough-guard', 'all engine outputs identical to input');
         const h = await tryHarvest(inputPath, detected, lang, stage, stages, t0, buffer, filename);
         if (h) return h;
+        // v2.26.0: upstream external engine fallback (passthrough path too).
+        if (route !== 'external') {
+          const efb = await tryExternal(inputPath, detected, stage, stages, t0, buffer, lang);
+          if (efb) return efb;
+        }
         // v2.24.0: vendored static lifter fallback (passthrough path too).
         const pfb = await tryPorted(inputPath, detected, stage, stages, t0, buffer, lang);
         if (pfb) return pfb;
@@ -576,7 +595,7 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
         const peeled = staticPeel(buffer, {
           detected,
           lang,
-          note: portedMissNote || 'engine output was identical to input — delivering the static peel instead',
+          note: portedMissNote || externalMissNote || 'engine output was identical to input — delivering the static peel instead',
         });
         stage('static-peel:hit', `${peeled.recoveredSize} bytes — ${peeled.how}`);
         return {
@@ -941,6 +960,10 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
 
 function pickRoute(detected, lang, buffer) {
   if (detected.id === 'pyarmor') return 'pyarmor';
+  // v2.26.0: the seven upstream engines in vendor/external/ take the first
+  // shot for their own families; a miss falls through to the ported lifter,
+  // Rust engine, jailed harvest and static peel.
+  if (EXTERNAL_FIRST.has(detected.id)) return 'external';
   // v2.24.0: families with a vendored static lifter route there FIRST — the
   // engine sweep + jailed harvest stay as fallbacks (dispatch below).
   if (PORTED_FIRST.has(detected.id)) return 'ported';
@@ -1331,6 +1354,69 @@ async function runLuaEngineRoute(inputPath, detected, stage, inLen = 0) {
   return { ok: false, note: familyWallNote(detected) };
 }
 
+// ---- upstream external engine routes (v2.26.0) -------------------------------
+// Seven vendored upstream repositories in vendor/external/, invoked through
+// src/external-engines.js -> spawnHardened. Same outcome contract as the other
+// routes; on a miss the ported static lifter (when one exists for the family)
+// runs immediately so its recovery isn't diluted by unrelated fallback tiers.
+
+async function runExternalRoute(inputPath, detected, stage, inLen = 0) {
+  const spec = externalEngineFor(detected.id);
+  if (!spec) return { ok: false };
+  stage('external:run', `${detected.name} → ${spec.label} (${Math.round(inLen / 1024)}KB in)`);
+  const r = await runExternal(detected.id, inputPath, { timeoutMs: Math.min(CONFIG.engineTimeoutMs, 180_000) });
+  if (r.ok) {
+    stage('external:hit', `${r.output.length}B recovered — ${r.how}`);
+    return {
+      ok: true,
+      files: [{ name: 'deobfuscated.lua', buffer: Buffer.from(r.output, 'utf8') }],
+      how: r.how,
+    };
+  }
+  stage('external:miss', String(r.error || 'no recovery').slice(0, 200));
+  // Keep the ported lifter's priority for families covered by both bridges.
+  const pfb = portedFamilyFor(detected.id);
+  if (pfb) {
+    const p = await runPorted(detected.id, inputPath, { timeoutMs: Math.min(CONFIG.engineTimeoutMs, 180_000) });
+    if (p.ok) {
+      stage('ported:hit', `${p.output.length}B recovered — ${p.how}`);
+      return {
+        ok: true,
+        files: [{ name: 'deobfuscated.lua', buffer: Buffer.from(p.output, 'utf8') }],
+        how: `${p.how} (ported)`,
+      };
+    }
+    stage('ported:miss', String(p.error || 'no recovery').slice(0, 160));
+  }
+  return { ok: false, portedNote: r.unavailable ? String(r.error) : null };
+}
+
+/** Fallback-tier upstream engine — returns a COMPLETE result object (like tryHarvest). */
+async function tryExternal(inputPath, detected, stage, stages, t0, buffer, lang) {
+  if (!externalEngineFor(detected.id)) return null;
+  const r = await runExternal(detected.id, inputPath, { timeoutMs: Math.min(CONFIG.engineTimeoutMs, 180_000) });
+  if (!r.ok) {
+    stage('external:miss', String(r.error || 'no recovery').slice(0, 160));
+    return null;
+  }
+  const codeName = 'deobfuscated.lua';
+  const post = postprocessFile(codeName, Buffer.from(r.output, 'utf8'));
+  stage('external:hit', `${post.data.length}B — ${r.how}`);
+  return {
+    ok: true,
+    code: post.data.toString('utf8'),
+    binaryOutput: false,
+    outputBuffer: null,
+    codeName,
+    detected, stages, durationMs: Date.now() - t0, lang: lang === 'js' ? 'js' : 'lua',
+    verification: verifyCode(post.data.toString('utf8'), { lang: lang === 'js' ? 'js' : 'lua', filename: codeName }),
+    originalSize: buffer.length,
+    recoveredSize: post.data.length,
+    how: `${r.how} (upstream, fallback)`,
+    engine: await engine.probe(),
+  };
+}
+
 // ---- ported OmniDBF lifter routes (v2.24.0) ---------------------------------
 // Primary route for PORTED_FIRST families and the fallback tier for moonveil.
 // Success returns the SAME outcome contract as the engine routes
@@ -1478,7 +1564,7 @@ async function runPyarmorRoute(inputPath, detected, stage, buffer) {
 
 async function webcrackRun(inputPath) {
   const outPath = path.join(os.tmpdir(), `bxbot-wc-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.js`);
-  const workerPath = new URL('./webcrack-worker.js', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1');
+  const workerPath = fileURLToPath(new URL('./webcrack-worker.js', import.meta.url));
   const r = await spawnHardened(process.execPath, [workerPath, inputPath, outPath], {
     timeoutMs: 160_000,
     label: 'webcrack',

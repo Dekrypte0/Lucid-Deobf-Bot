@@ -1,0 +1,132 @@
+/**
+ * v2.26.0 suite — vendored upstream deobfuscator engine bridge.
+ *
+ * Covers:
+ *   1. All seven upstream repositories are vendored and registered.
+ *   2. Availability reporting + dynamic-engine gate + missing-binary handling.
+ *   3. Hardened invocation of an actual engine (MoonSec V2 Python) on a
+ *      non-family input returns a clean failure without crashing or leaking.
+ *   4. Detection + command catalog agree on every wired family.
+ *
+ * Run: node test/external-engines.js
+ */
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import fsp from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  EXTERNAL_ENGINES, EXTERNAL_FIRST, UPSTREAM_REPOS, VENDOR_EXTERNAL,
+  externalEngineFor, externalEngineStatus, externalBlockReason, runExternal,
+} from '../src/external-engines.js';
+import { detectService, serviceById } from '../src/detect.js';
+import { SERVICE_COMMANDS, resolveForced } from '../src/service-catalog.js';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+let pass = 0;
+let fail = 0;
+function ok(name, fn) {
+  try { fn(); console.log(`  ✓ ${name}`); pass += 1; }
+  catch (e) { console.error(`  ✗ ${name}\n    ${e?.stack || e}`); fail += 1; }
+}
+async function okAsync(name, fn) {
+  try { await fn(); console.log(`  ✓ ${name}`); pass += 1; }
+  catch (e) { console.error(`  ✗ ${name}\n    ${e?.stack || e}`); fail += 1; }
+}
+
+console.log('external engines:');
+
+ok('all seven upstream repositories are vendored', () => {
+  const repos = Object.values(UPSTREAM_REPOS);
+  assert.equal(repos.length, 7, 'all 7 upstream repos must be tracked');
+  for (const { dir } of repos) {
+    assert.ok(fs.statSync(path.join(VENDOR_EXTERNAL, dir)).isDirectory(), `${dir} missing`);
+  }
+  assert.ok(fs.statSync(path.join(VENDOR_EXTERNAL, 'README.md')).isFile(), 'credits README missing');
+});
+
+ok('registry covers every upstream engine', () => {
+  for (const id of Object.keys(EXTERNAL_ENGINES)) assert.ok(EXTERNAL_FIRST.has(id));
+  // Prometheus and Ironveil V1 are served by the ported OmniDBF bridges.
+  assert.ok(externalEngineFor('prometheus') === null);
+  assert.ok(externalEngineFor('ironveil') === null);
+  assert.equal(UPSTREAM_REPOS.prometheus.bridge, 'ported.js');
+  assert.equal(UPSTREAM_REPOS.ironveil_v1.bridge, 'ported.js');
+});
+
+ok('availability report is well formed', () => {
+  const status = externalEngineStatus();
+  assert.equal(status.length, Object.keys(EXTERNAL_ENGINES).length);
+  for (const s of status) {
+    assert.equal(typeof s.available, 'boolean');
+    assert.equal(typeof s.label, 'string');
+    assert.ok(s.upstream);
+    assert.equal(s.available, externalBlockReason(EXTERNAL_ENGINES[s.id]) === null);
+  }
+});
+
+ok('dynamic engines are gated off by default', () => {
+  for (const id of ['moonveil', 'goofyscator']) {
+    const spec = externalEngineFor(id);
+    assert.equal(spec.dynamic, true, `${id} must be marked dynamic`);
+    if (!/^(?:1|true|yes)$/i.test(process.env.EXTERNAL_DYNAMIC || '')) {
+      assert.match(externalBlockReason(spec) || '', /EXTERNAL_DYNAMIC=1/);
+    }
+  }
+});
+
+ok('unknown family is rejected cleanly', () => {
+  assert.equal(externalEngineFor('not_a_real_family'), null);
+});
+
+ok('detection + service commands cover all wired families', () => {
+  for (const id of Object.keys(EXTERNAL_ENGINES)) {
+    assert.ok(serviceById(id), `detect.js missing ${id}`);
+    assert.ok(SERVICE_COMMANDS.some((c) => c.serviceId === id), `service-catalog.js missing command for ${id}`);
+  }
+  // Real signature hits for the seven headline engines.
+  const samples = [
+    ['--[[ Protected_by_MoonSecV2 ]] local x=1', 'moonsec_v2'],
+    ['--[[ Prometheus ]] local x=1', 'prometheus'],
+    ['--[[ obfuscated by IronVeil ]] local x=1', 'ironveil'],
+    ['--[[ obfuscated using PSU Obfuscator v4.1 ]] local x=1', 'psu'],
+    ['--[[ generated using MoonVeil v1.4.5 ]] local x=1', 'moonveil'],
+    ['--[[ 77fuscator v0.6.1 ]] local x=1', '77fuscator'],
+    ['local x = "6pack" -- goofyscator', 'goofyscator'],
+  ];
+  for (const [src, id] of samples) {
+    const d = detectService(Buffer.from(src));
+    assert.equal(d.best?.service?.id, id, `detection expected ${id}, got ${d.best?.service?.id}`);
+  }
+  const forced = resolveForced(null, { id: 'moonsec_v2', tag: 'ms2' });
+  assert.equal(forced?.id, 'moonsec_v2');
+});
+
+await okAsync('unknown family runExternal returns ok:false', async () => {
+  const r = await runExternal('not_a_real_family', path.join(here, 'fixtures', 'ported', 'clyde_sample.lua'));
+  assert.equal(r.ok, false);
+});
+
+await okAsync('MoonSec V2 Python engine runs hardened (success + clean error path)', async () => {
+  if (externalBlockReason(externalEngineFor('moonsec_v2'))) return; // runtime absent on host
+  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'ext-test-'));
+  const p = path.join(dir, 'input.lua');
+  try {
+    await fsp.writeFile(p, 'local x = 1 + 2\nreturn x\n');
+    const r = await runExternal('moonsec_v2', p, { timeoutMs: 30_000 });
+    assert.equal(typeof r.ok, 'boolean');
+    assert.equal(r.how, externalEngineFor('moonsec_v2').label);
+    if (r.ok) assert.ok(r.output.length < 100_000);
+    // Invalid UTF-8 must be rejected cleanly with a diagnostic, never a crash.
+    await fsp.writeFile(p, Buffer.from([0xff, 0xfe, 0x00, 0x80]));
+    const bad = await runExternal('moonsec_v2', p, { timeoutMs: 30_000 });
+    assert.equal(bad.ok, false);
+    assert.ok(bad.error);
+  } finally {
+    await fsp.rm(dir, { recursive: true, force: true });
+  }
+});
+
+console.log(`\n${pass} passed, ${fail} failed`);
+if (fail) process.exit(1);

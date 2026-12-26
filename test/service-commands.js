@@ -92,7 +92,7 @@ await check('registry: all 16 catalog commands exist (prefix + slash) with exact
     assert.match(json.name, /^[-_\p{L}\p{N}]{1,32}$/u, `.${spec.cmd} is not a valid slash command name`);
     if (spec.serviceId) assert.equal(cmd.serviceCmd, true, `.${spec.cmd} must flag serviceCmd`);
   }
-  assert.equal(SERVICE_COMMANDS.length, 17, "catalog must list exactly 17 service commands (v2.24.0 added .prostone)");
+  assert.equal(SERVICE_COMMANDS.length, 19, "catalog must list exactly 19 service commands (v2.26.0 added .xh + .obfio)");
   assert.equal(commandByName('l'), loggerCmd, '.l must be the environment logger');
 });
 
@@ -121,13 +121,13 @@ await check('supported card: exact per-command lines + exact usage line', () => 
     assert.ok(s.includes(line), `card missing line: ${line}`);
   }
   assert.ok(s.includes(serviceUsageLine('.')), `card missing usage line: ${serviceUsageLine('.')}`);
-  // order must follow the catalog (l first, luast penultimate, prostone last — v2.24.0)
+  // order must follow the catalog (l first, prostone last — v2.26.0)
   const first = serviceCommandLines('.')[0];
   const last = serviceCommandLines('.').at(-1);
   assert.ok(s.indexOf(first) < s.indexOf(last), 'card order must match the catalog order');
   assert.ok(first.includes('`.l` — **Environment Logger**'), `first line wrong: ${first}`);
   assert.ok(last.includes('`.prostone` — **Prostone**'), `last line wrong: ${last}`);
-  assert.ok(serviceCommandLines('.').at(-2).includes('`.luast` — **LuaST**'), 'luast must stay penultimate');
+  assert.ok(serviceCommandLines('.').at(-2).includes('`.obfio` — **obfuscator.io**'), '.obfio must be penultimate');
 });
 
 // ---- 3. resolveForced ------------------------------------------------------------

@@ -1,0 +1,119 @@
+name: external engines
+
+# Builds the vendored .NET deobfuscators on GitHub-hosted runners and publishes
+# their self-contained executables as the `external-engines-v1` release asset
+# consumed by bin/prepare-external-engines.js. Nothing is compiled locally.
+# IronBrew2Deobfuscator is excluded: its upstream sibling IronBrew2 library is
+# not shipped in nestedexpression/lua-deobfuscators (see vendor/external/README.md).
+
+on:
+  push:
+    branches: [main, "arena/**"]
+    paths: ["vendor/external/**", "src/external-engines.js", "test/external-engines.js", ".github/workflows/build-external-engines.yml"]
+    tags: ["external-engines-v*"]
+  pull_request:
+    paths: ["vendor/external/**", "src/external-engines.js", "test/external-engines.js"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sources:
+    name: source engines + bot tests
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - run: npm ci
+      - run: npm test
+      - run: node test/external-engines.js
+
+  build:
+    name: .NET (${{ matrix.platform }})
+    needs: sources
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            platform: linux-x64
+            rid: linux-x64
+            ext: ""
+          - os: windows-2022
+            platform: win-x64
+            rid: win-x64
+            ext: ".exe"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+      - name: publish self-contained engines
+        run: |
+          set -euo pipefail
+          EXT="${{ matrix.ext }}"
+          RID="${{ matrix.rid }}"
+          PLAT="${{ matrix.platform }}"
+          root="vendor/external"
+          declare -A projects=(
+            ["deobfuscator"]="$root/77fuscator/deobfuscator.csproj"
+            ["HerculesDeobfuscator"]="$root/6pack/hercules/src/HerculesDeobfuscator.csproj"
+            ["XHiderDeobfuscator"]="$root/6pack/xhider/src/XHiderDeobfuscator.csproj"
+            ["MoonVeil"]="$root/moonveil-145/MoonVeil/MoonVeil.csproj"
+          )
+          for name in deobfuscator HerculesDeobfuscator XHiderDeobfuscator MoonVeil; do
+            echo "=== publishing $name ($RID) ==="
+            dotnet publish "${projects[$name]}" -c Release -r "$RID" --self-contained true \
+              -o "stage/$PLAT/$name"
+            test -f "stage/$PLAT/$name/$name$EXT" || { echo "missing binary $name$EXT"; exit 1; }
+          done
+          tar -czf "external-engines-$PLAT.tar.gz" -C stage "$PLAT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: external-engines-${{ matrix.platform }}
+          path: external-engines-${{ matrix.platform }}.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: publish external-engines-v1 release
+    needs: [sources, build]
+    if: startsWith(github.ref, 'refs/tags/external-engines-v') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: external-engines-*
+          path: release-assets
+          merge-multiple: true
+      - name: create or update release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="external-engines-v1"
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "External deobfuscator engines v1" \
+              --notes "Self-contained .NET builds of the vendored upstream engines in vendor/external/ (77fuscator, Hercules, XHider, MoonVeil 1.4.5). Downloaded by bin/prepare-external-engines.js." \
+              release-assets/*.tar.gz
+          else
+            for f in release-assets/*.tar.gz; do
+              gh release upload "$TAG" "$f" --clobber
+            done
+          fi

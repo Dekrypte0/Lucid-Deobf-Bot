@@ -31,5 +31,10 @@ RUN node -e "\
 
 ENV ENGINE_PATH=/app/bin/bypassx-deobf
 
+# Vendored upstream engines (vendor/external/): Node/Python/Java sources need
+# only their runtime; the .NET binaries are downloaded best-effort from the
+# external-engines-v1 release (build-external-engines.yml).
+RUN node bin/prepare-external-engines.js
+
 EXPOSE 3000
 CMD ["node", "src/index.js"]
