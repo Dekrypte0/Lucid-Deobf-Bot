@@ -81,7 +81,7 @@ client.once(Events.ClientReady, async (c) => {
   await registerSlashCommands();
   const engine = await probeEngine();
   if (!engine.available) {
-    logger.warn({}, 'engine not available — runs will fail until bin/prepare-engine.js completes');
+    logger.warn({}, 'engine binary unavailable — Lua CLI stages will miss; check ENGINE_PATH or the Rust release asset');
   }
   // Neon database (optional — fully functional without it).
   if (db.describe().enabled) {
