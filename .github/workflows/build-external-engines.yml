@@ -36,8 +36,21 @@ jobs:
           distribution: temurin
           java-version: "21"
       - run: npm ci
-      - run: npm test
-      - run: node test/external-engines.js
+      # Offline suites that need no optional CI-built harness binaries and no
+      # live third-party GitHub URLs (links.js / luraph-ext.js / luraph14.js
+      # depend on external assets and are run manually).
+      - name: offline bot test suites
+        run: |
+          for suite in \
+            static-peel.js harvest-chunks.js confirm-gate.js owner-guard.js \
+            dashboard.js v2-smoke.js chunk-paste.js env-sanity.js setprefix.js \
+            antitamper.js luau-shim.js vm-lift.js prometheus-deep.js layers.js \
+            deobf-ack.js final-scan-fixes.js jte-lift.js service-commands.js \
+            thirdparty-samples.js luraph14-wire.js xfuscator.js ported.js \
+            notable.js envlog.js dex-upgrades.js external-engines.js; do
+            echo "=== $suite ==="
+            node "test/$suite" || exit 1
+          done
 
   build:
     name: .NET (${{ matrix.platform }})
