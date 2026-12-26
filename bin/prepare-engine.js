@@ -46,12 +46,10 @@ for (const file of candidates) {
   if (verify(file, { quiet: true })) process.exit(0);
 }
 
-async function downloadEngine() {
-  const url = CONFIG.engineUrl;
-  if (!url) throw new Error('ENGINE_URL is not set');
+async function downloadFrom(url) {
   const parsed = new URL(url);
   if (parsed.protocol !== 'https:' || parsed.hostname !== 'github.com') {
-    throw new Error('ENGINE_URL must be an HTTPS GitHub release URL');
+    throw new Error('engine asset URL must use HTTPS github.com');
   }
   console.log(`downloading Rust engine: ${url}`);
   const response = await fetch(url, {
@@ -85,9 +83,20 @@ async function downloadEngine() {
   }
 }
 
-try {
-  await downloadEngine();
-} catch (error) {
-  console.error(`Rust engine unavailable: ${String(error?.message || error).slice(0, 240)}`);
+const canonicalRelease = 'https://github.com/Dekrypte0/Lucid-Deobf-Bot/releases/latest/download/bypassx-deobf.gz';
+const urls = [...new Set([canonicalRelease, CONFIG.engineUrl].filter(Boolean))];
+let lastError;
+for (const url of urls) {
+  try {
+    await downloadFrom(url);
+    lastError = null;
+    break;
+  } catch (error) {
+    lastError = error;
+    console.warn(`engine asset failed: ${String(error?.message || error).slice(0, 200)}`);
+  }
+}
+if (lastError) {
+  console.error(`Rust engine unavailable: ${String(lastError?.message || lastError).slice(0, 240)}`);
   console.error('Bot will start in degraded mode; Lua deobfuscation needs a valid ENGINE_PATH or published release asset.');
 }
