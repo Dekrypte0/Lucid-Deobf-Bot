@@ -371,6 +371,33 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
       const priorityLuraph15 = (detected.id === 'luraph' || detected.id === 'tokrascript')
         && /^v15/i.test(detected.version || '') && lang === 'lua';
       if (priorityLuraph15) {
+        // Try the native Rust VM lifter first. This is the full capture + CFG/SSA
+        // engine; the older Node/Python adapter below is a complementary
+        // fallback. Incomplete traces are never promoted to a full-source hit.
+        stage('luraph15:rustvm-attempt', 'native Rust VM capture + symbolic CFG/SSA lift');
+        try {
+          const { runLuraphRust } = await import('./luraph-rust.js');
+          const rustVm = await runLuraphRust(working.toString('utf8'), {
+            timeoutMs: Math.min(Math.max(15_000, deadline - Date.now() - 15_000), 75_000),
+            version: detected.version || 'v15.1',
+          });
+          if (rustVm?.complete) {
+            stage('luraph15:rustvm-hit', rustVm.how);
+            const post = postprocessFile('recovered.lua', Buffer.from(rustVm.code, 'utf8'));
+            return {
+              ok: true, code: post.data.toString('utf8'), binaryOutput: false,
+              outputBuffer: null, codeName: 'recovered.lua', detected, stages,
+              durationMs: Date.now() - t0, lang, verification: rustVm.verification,
+              originalSize: buffer.length, recoveredSize: post.data.length,
+              how: 'Luraph v15 native Rust VM devirtualization (complete CFG/SSA lift)',
+              partialNote: `Native offline Rust VM lift: ${rustVm.functions} functions recovered, ${rustVm.unlifted} unlifted blocks.`,
+              engine: await engine.probe(),
+            };
+          }
+          stage('luraph15:rustvm-miss', rustVm?.how || 'native VM lifter unavailable or produced no verified full lift');
+        } catch (e) {
+          stage('luraph15:rustvm-miss', String(e?.message || e).slice(0, 140));
+        }
         stage('luraph15:ext-attempt', 'priority offline v15 recovery before generic engines');
         try {
           const { runExtDeobf } = await import('./luraph15-ext.js');

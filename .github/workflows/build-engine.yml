@@ -7,10 +7,10 @@ name: engine
 on:
   push:
     branches: [main, "arena/**"]
-    paths: ["engine/**", ".github/workflows/build-engine.yml"]
+    paths: ["engine/**", "vendor/external/2zvh-luraph/**", "src/luraph-rust.js", "src/pipeline.js", "test/luraph-rust.js", "Dockerfile", ".github/workflows/build-engine.yml"]
     tags: ["engine-v*"]
   pull_request:
-    paths: ["engine/**", ".github/workflows/build-engine.yml"]
+    paths: ["engine/**", "vendor/external/2zvh-luraph/**", "src/luraph-rust.js", "src/pipeline.js", "test/luraph-rust.js", "Dockerfile", ".github/workflows/build-engine.yml"]
   workflow_dispatch:
 
 permissions:
@@ -55,6 +55,31 @@ jobs:
           set -o pipefail
           cargo test --locked --all-targets 2>&1 | tee test.log
           { echo "### engine test results"; grep -E "Running|test result" test.log; } >> "$GITHUB_STEP_SUMMARY"
+
+  luraph-vm:
+    name: build and test native Luraph VM lifter
+    runs-on: ubuntu-22.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: format and test vendored native VM lifter
+        run: |
+          cargo fmt --manifest-path vendor/external/2zvh-luraph/src/native/Cargo.toml -- --check
+          cargo test --manifest-path vendor/external/2zvh-luraph/src/native/Cargo.toml --locked
+      - name: build vendored native VM lifter
+        working-directory: vendor/external/2zvh-luraph/src/native
+        run: cargo build --locked --release
+      - name: smoke-test full devirtualization on the linked real sample
+        run: |
+          chmod +x vendor/external/2zvh-luraph/src/bin/linux-x86_64/luau*
+          LURAPH_RUST_BIN="$GITHUB_WORKSPACE/vendor/external/2zvh-luraph/src/native/target/release/luraph-deob" \
+            node test/luraph-rust.js
 
   build:
     name: build release (x86_64-unknown-linux-gnu)
