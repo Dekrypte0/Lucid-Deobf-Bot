@@ -8,7 +8,7 @@ RUN cargo build --locked --release
 # Build the full Luraph VM capture + symbolic CFG/SSA lifter (separate from the
 # generic static Rust rewriter above). Its sources and patched Luau runtime are
 # vendored under vendor/external/2zvh-luraph.
-FROM rust:1.85-slim AS luraph-vm-builder
+FROM rust:stable-bookworm AS luraph-vm-builder
 WORKDIR /build/luraph
 COPY vendor/external/2zvh-luraph/src/native/Cargo.toml src/native/Cargo.toml
 COPY vendor/external/2zvh-luraph/src/native/Cargo.lock src/native/Cargo.lock
