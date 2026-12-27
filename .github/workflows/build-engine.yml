@@ -92,6 +92,7 @@ jobs:
           chmod +x vendor/external/2zvh-luraph/src/bin/linux-x86_64/luau*
           set +e
           LURAPH_RUST_BIN="$GITHUB_WORKSPACE/vendor/external/2zvh-luraph/src/native/target/release/luraph-deob" \
+          LURAPH_DIAGNOSTIC_OUTPUT="$RUNNER_TEMP/luraph-v15.1-partial.luau" \
             node test/luraph-rust.js > "$RUNNER_TEMP/luraph-vm-smoke.log" 2>&1
           rc=$?
           cat "$RUNNER_TEMP/luraph-vm-smoke.log"
@@ -100,6 +101,16 @@ jobs:
             echo "::error title=Native Luraph VM recovery result::$detail"
           fi
           exit "$rc"
+      - name: upload partial VM output for analysis
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: luraph-partial-lift-diagnostics
+          path: |
+            ${{ runner.temp }}/luraph-v15.1-partial.luau
+            ${{ runner.temp }}/luraph-vm-smoke.log
+          if-no-files-found: ignore
+          retention-days: 2
 
   build:
     name: build release (x86_64-unknown-linux-gnu)

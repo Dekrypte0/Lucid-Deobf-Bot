@@ -26,6 +26,10 @@ for (const file of candidates) {
   }));
   assert.equal(result.verification.status, 'verified', `${file}: invalid emitted source`);
   if (!result.complete) {
+    if (process.env.LURAPH_DIAGNOSTIC_OUTPUT) {
+      fs.writeFileSync(process.env.LURAPH_DIAGNOSTIC_OUTPUT, result.code, { mode: 0o600 });
+      console.error(`PARTIAL_LIFT_SAVED ${process.env.LURAPH_DIAGNOSTIC_OUTPUT}`);
+    }
     console.error(`INCOMPLETE_NATIVE_VM_RESULT ${JSON.stringify({ file, ...result, code: undefined })}`);
     assert.fail(`${file}: wanted a complete CFG/SSA source lift, got ${result.how}`);
   }
