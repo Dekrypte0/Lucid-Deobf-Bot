@@ -389,11 +389,13 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
               durationMs: Date.now() - t0, lang, verification: ext.verification,
               originalSize: buffer.length, recoveredSize: post.data.length,
               how: ext.phase === 'trace'
-                ? 'Luraph v15 devirtualization (offline behaviour-trace recovery)'
-                : 'Luraph v15 devirtualization (offline CFG+SSA full-source lift)',
+                ? (ext.complete
+                  ? 'Luraph v15 devirtualization (offline behaviour trace; run completed)'
+                  : 'Luraph v15 partial behaviour trace (emulator run aborted)')
+                : 'Luraph v15 devirtualization (offline CFG+SSA lift)',
               partialNote: ext.phase === 'trace'
-                ? `Luraph ${detected.version}: executed statements recovered by offline behavior tracing; completeness depends on runtime paths exercised.`
-                : `Luraph ${detected.version}: source recovered by offline CFG+SSA devirtualization.`,
+                ? `Only statements observed in the offline emulator are included; this is not guaranteed complete source. Run status: ${ext.runStatus || 'unknown'}.`
+                : `Source reconstructed by offline CFG+SSA devirtualization (${ext.how}).`,
               engine: await engine.probe(),
             };
           }
@@ -725,11 +727,13 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
                 originalSize: buffer.length,
                 recoveredSize: post.data.length,
                 how: tracePhase
-                  ? 'Luraph v15 devirtualization (vendored engine, behaviour-trace recovery)'
-                  : 'Luraph v15 devirtualization (vendored CFG+SSA full-source lift)',
+                  ? (ext.complete
+                    ? 'Luraph v15 devirtualization (vendored behaviour trace; run completed)'
+                    : 'Luraph v15 partial behaviour trace (emulator run aborted)')
+                  : 'Luraph v15 devirtualization (vendored CFG+SSA lift)',
                 partialNote: tracePhase
-                  ? `Luraph ${verStr || 'v15.x'}: **source recovered** by the vendored engine's behaviour-trace pass — the sample ran in the offline emulator and its executed statements were recorded and re-emitted as real source (${ext.how}).`
-                  : `Luraph ${verStr || 'v15.x'}: **full source recovered** by the vendored devirtualization engine — control flow, closures and constants reconstructed (${ext.how}).`,
+                  ? `Only statements observed in the offline emulator are included; this is not guaranteed complete source. Run status: ${ext.runStatus || 'unknown'}. (${ext.how})`
+                  : `Source reconstructed by the vendored CFG+SSA devirtualizer (${ext.how}).`,
                 engine: await engine.probe(),
               };
             }
@@ -1203,11 +1207,13 @@ async function tryHarvest(inputPath, detected, lang, stage, stages, t0, inBuffer
           originalSize: inBuffer.length,
           recoveredSize: post.data.length,
           how: ext.phase === 'trace'
-            ? 'Luraph v15 devirtualization (offline behaviour-trace recovery)'
-            : 'Luraph v15 devirtualization (offline CFG+SSA full-source lift)',
+            ? (ext.complete
+              ? 'Luraph v15 devirtualization (offline behaviour trace; run completed)'
+              : 'Luraph v15 partial behaviour trace (emulator run aborted)')
+            : 'Luraph v15 devirtualization (offline CFG+SSA lift)',
           partialNote: ext.phase === 'trace'
-            ? `Luraph ${detected.version || 'v15.x'}: source recovered by the vendored offline emulator's behaviour-trace pass (${ext.how}).`
-            : `Luraph ${detected.version || 'v15.x'}: source recovered by the vendored offline devirtualizer (${ext.how}).`,
+            ? `Only statements observed in the offline emulator are included; completeness is not guaranteed. Run status: ${ext.runStatus || 'unknown'}. (${ext.how})`
+            : `Source reconstructed by the vendored offline devirtualizer (${ext.how}).`,
           engine: await engine.probe(),
         };
       }

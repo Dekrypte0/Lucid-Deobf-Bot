@@ -99,6 +99,7 @@ async function runExtPhase(sampleText, { timeoutMs = 150_000, version = 'v15', e
     });
     const seconds = Math.round((Date.now() - t0) / 100) / 10;
     const stdout = (r.stdout || '').toString('utf8');
+    const diagnostics = `${stdout}\n${(r.stderr || '').toString('utf8')}`;
 
     let code = null;
     try {
@@ -112,18 +113,23 @@ async function runExtPhase(sampleText, { timeoutMs = 150_000, version = 'v15', e
     const verification = verifyCode(code, { lang: 'lua', filename: 'luraph15-ext.lua' });
     if (verification.status !== 'verified') return null;
 
-    const fnM = /(\d+) functions?, \d+ unlifted/.exec(stdout);
+    const fnM = /(\d+) functions?, \d+ unlifted/.exec(diagnostics);
     const fns = fnM ? Number(fnM[1]) : null;
-    const stmtM = /(\d+) statements recorded/.exec(stdout);
+    const stmtM = /(\d+) statements recorded/.exec(diagnostics);
     const stmts = stmtM ? Number(stmtM[1]) : null;
     const trace = extraArgs.includes('--no-devirt');
+    const statusM = /run status:\s*([^\r\n]+)/i.exec(diagnostics);
+    const runStatus = statusM ? statusM[1].trim() : null;
+    const traceComplete = !trace || /^finished\b/i.test(runStatus || '');
     return {
       code,
       seconds,
       phase: trace ? 'trace' : 'devirt',
+      complete: traceComplete,
+      runStatus,
       how: trace
-        ? `full source via vendored Luraph ${version} engine — behaviour-trace recovery${stmts ? `, ${stmts} statements recorded` : ''} (${seconds}s)`
-        : `full source via vendored Luraph v15 devirtualizer (CFG+SSA lift${fns ? `, ${fns} functions` : ''}, ${seconds}s)`,
+        ? `${traceComplete ? 'source' : 'PARTIAL executed statements'} via vendored Luraph ${version} engine — behaviour-trace recovery${stmts ? `, ${stmts} statements recorded` : ''}${runStatus ? `, run ${runStatus}` : ''} (${seconds}s)`
+        : `source via vendored Luraph v15 devirtualizer (CFG+SSA lift${fns ? `, ${fns} functions` : ''}, ${seconds}s)`,
       verification,
     };
   } catch {

@@ -96,6 +96,8 @@ test('linked terrorlua cf96 sample: full pipeline prioritizes offline recovery a
   assert.match(result.code, /Instance\.new\("Folder"\)/);
   assert.match(result.code, /ScreenGui/);
   assert.match(result.code, /Path2D/);
+  assert.match(result.partialNote || '', /Run status: aborted/i,
+    'an emulator-aborted trace must be identified as partial, never advertised as full source');
 }, 60_000);
 
 test('opaque Lua VM heuristic: large numeric dispatcher candidate is selected, ordinary code is not', async () => {
