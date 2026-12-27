@@ -68,6 +68,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
+      - name: install bot verification dependencies
+        run: npm ci --no-audit --no-fund --ignore-scripts
       - name: test vendored native VM lifter
         continue-on-error: true
         run: |
