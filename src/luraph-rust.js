@@ -16,6 +16,7 @@ import { logger } from './logger.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const VENDOR_ROOT = path.join(ROOT, 'vendor', 'external', '2zvh-luraph');
+const LUAU_AST = path.join(VENDOR_ROOT, 'src', 'bin', 'linux-x86_64', 'luau-ast');
 const BIN_CANDIDATES = [
   process.env.LURAPH_RUST_BIN,
   path.join(ROOT, 'bin', 'luraph-deob'),
@@ -32,13 +33,31 @@ export function probeLuraphRust() {
   }) || null;
   const runtimeOk = fs.existsSync(path.join(VENDOR_ROOT, 'src', 'runtime', 'envlog.luau'))
     && fs.existsSync(path.join(VENDOR_ROOT, 'src', 'bin', 'linux-x86_64', 'luau'))
-    && fs.existsSync(path.join(VENDOR_ROOT, 'src', 'bin', 'linux-x86_64', 'luau-ast'));
+    && fs.existsSync(LUAU_AST);
   cached = {
     available: Boolean(binary && runtimeOk),
     binary,
     reason: !binary ? 'native Luraph VM binary not built' : !runtimeOk ? 'vendored Luau runtime files missing' : 'ok',
   };
   return cached;
+}
+
+async function astValid(source) {
+  const input = path.join(os.tmpdir(), `bx-luraph-check-${process.pid}-${Date.now()}.luau`);
+  try {
+    await fsp.writeFile(input, source, { mode: 0o600 });
+    const result = await spawnHardened(LUAU_AST, [input], {
+      cwd: VENDOR_ROOT,
+      timeoutMs: 30_000,
+      maxBuffer: 16 * 1024 * 1024,
+      label: 'luraph-luau-ast-check',
+    });
+    return result.code === 0;
+  } catch {
+    return false;
+  } finally {
+    await fsp.rm(input, { force: true }).catch(() => {});
+  }
 }
 
 /**
@@ -95,8 +114,12 @@ export async function runLuraphRust(sampleText, {
       }, 'native Luraph VM did not emit a source candidate');
       return null;
     }
-    const verification = verifyCode(code, { lang: 'lua', filename: 'luraph-rust-vm.luau' });
-    if (verification.status !== 'verified') return null;
+    const validated = await astValid(code);
+    if (!validated) {
+      logger.warn({ bytes: Buffer.byteLength(code), sample: code.slice(0, 240) }, 'native Luraph output failed Luau AST validation');
+      return null;
+    }
+    const verification = { status: 'verified', lang: 'luau', detail: 'Luau syntax OK (bundled Luau AST parser)' };
     const runStatus = done?.trace ? 'trace-only' : 'devirtualized';
     const complete = Boolean(done && !done.trace && Number(done.unlifted ?? 0) === 0 && Number(done.functions ?? 0) > 0);
     const elapsedMs = Date.now() - started;
@@ -114,9 +137,10 @@ export async function runLuraphRust(sampleText, {
         ? `native Luraph ${version} CFG/SSA VM lift (${done.functions} functions, ${elapsedMs}ms)`
         : `native Luraph VM produced only ${runStatus} or an incomplete lift (${done?.functions || 0} functions, ${done?.unlifted ?? 'unknown'} unlifted, ${elapsedMs}ms)`,
     };
-  } catch {
+  } catch (error) {
+    logger.warn({ error: error?.message || String(error) }, 'native Luraph VM invocation failed');
     return null;
   } finally {
-    try { await fsp.rm(dir, { recursive: true, force: true }); } catch { /* best effort */ }
+    await fsp.rm(dir, { recursive: true, force: true }).catch(() => {});
   }
 }
