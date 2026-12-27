@@ -60,6 +60,18 @@ test('runExtDeobf: hybrid CPS-loader v15.1 fixture → source via trace recovery
   fs.writeFileSync(path.join(root, 'var', 'test-ext-trace-output.lua'), r.code);
 }, 90_000);
 
+test('full bot pipeline: v15.1 fixture uses dedicated recovery before generic VM lift', async () => {
+  if (!fs.existsSync(hybrid)) this.skip();
+  const { deobfuscate } = await import(pathToFileURL(path.join(root, 'src', 'pipeline.js')).href);
+  const buffer = fs.readFileSync(hybrid);
+  const result = await deobfuscate({ buffer, filename: path.basename(hybrid) });
+  assert.equal(result.ok, true);
+  assert.equal(result.verification.status, 'verified');
+  assert.ok(result.stages.some((s) => s.name === 'luraph15:ext-hit'), 'dedicated v15 recovery should produce output');
+  assert.ok(!result.stages.some((s) => s.name === 'vm-lift'), 'should avoid generic VM lift on this known v15 layout');
+  assert.match(result.code, /Instance\.new\("Folder"\)/);
+}, 90_000);
+
 let failed = 0;
 for (const t of tests) {
   try {

@@ -78,7 +78,12 @@ const liftWorkerPath = fileURLToPath(new URL('./vm-lift-worker.js', import.meta.
  */
 export async function liftVM(inputPath, { timeoutMs = 120_000 } = {}) {
   const wallMs = Math.max(5_000, timeoutMs - 10_000);
-  const r = await spawnHardened(process.execPath, ['--max-old-space-size=512', liftWorkerPath, inputPath, String(wallMs)], {
+  // The lift worker shares the Render container's memory limit with the bot.
+  // A 512 MB child heap can OOM-kill the entire service before its timeout and
+  // prevent any result from being sent. Keep the child bounded and let the
+  // pipeline return a graceful miss to the static fallback instead.
+  const liftHeapMb = Math.max(160, Math.min(256, Number.parseInt(process.env.VM_LIFT_HEAP_MB || '192', 10) || 192));
+  const r = await spawnHardened(process.execPath, [`--max-old-space-size=${liftHeapMb}`, liftWorkerPath, inputPath, String(wallMs)], {
     timeoutMs,
     label: 'vm-lift',
     maxBuffer: 64 * 1024 * 1024,

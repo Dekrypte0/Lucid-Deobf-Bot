@@ -1125,6 +1125,44 @@ async function chunkArtifactResult(art, h, detected, stages, t0, inBuffer, lang,
 async function tryHarvest(inputPath, detected, lang, stage, stages, t0, inBuffer, filename) {
   const eligible = (lang === 'lua' && HARVEST_ELIGIBLE.has(detected.id)) || lang === 'unknown';
   if (!eligible) return null;
+  // Luraph v15 has a dedicated offline devirtualizer. Run it before the
+  // generic VM lifter so small Render instances don't spend their memory
+  // budget probing the same loader first.
+  if ((detected.id === 'luraph' || detected.id === 'tokrascript') && /^v15/i.test(detected.version || '')) {
+    stage('luraph15:ext-attempt', 'dedicated offline v15 devirtualizer before generic VM capture');
+    try {
+      const { runExtDeobf } = await import('./luraph15-ext.js');
+      const ext = await runExtDeobf(inBuffer.toString('utf8'), {
+        timeoutMs: Math.min(CONFIG.engineTimeoutMs, 60_000),
+        version: detected.version || 'v15',
+      });
+      if (ext?.code) {
+        stage('luraph15:ext-hit', `${ext.code.length} bytes — ${ext.how}`);
+        const post = postprocessFile('recovered.lua', Buffer.from(ext.code, 'utf8'));
+        return {
+          ok: true,
+          code: post.data.toString('utf8'),
+          binaryOutput: false,
+          outputBuffer: null,
+          codeName: 'recovered.lua',
+          detected, stages, durationMs: Date.now() - t0, lang,
+          verification: ext.verification,
+          originalSize: inBuffer.length,
+          recoveredSize: post.data.length,
+          how: ext.phase === 'trace'
+            ? 'Luraph v15 devirtualization (offline behaviour-trace recovery)'
+            : 'Luraph v15 devirtualization (offline CFG+SSA full-source lift)',
+          partialNote: ext.phase === 'trace'
+            ? `Luraph ${detected.version || 'v15.x'}: source recovered by the vendored offline emulator's behaviour-trace pass (${ext.how}).`
+            : `Luraph ${detected.version || 'v15.x'}: source recovered by the vendored offline devirtualizer (${ext.how}).`,
+          engine: await engine.probe(),
+        };
+      }
+      stage('luraph15:ext-miss', 'dedicated devirtualizer did not match this build; falling back to jailed capture');
+    } catch (e) {
+      stage('luraph15:ext-miss', String(e?.message || e).slice(0, 140));
+    }
+  }
   // v1.9.0: the lifting worker supersedes the plain harvester — it does
   // everything the harvester does (load()-chunk capture, string sinks) PLUS
   // VM state capture + behavioral opcode probing for devirtualization.
