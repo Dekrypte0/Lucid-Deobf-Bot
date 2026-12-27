@@ -22,7 +22,10 @@ RUN npm ci --omit=dev --no-audit --no-fund --ignore-scripts
 COPY . .
 RUN node scripts/patch-fengari-luau.mjs
 COPY --from=engine-builder /build/engine/target/release/bypassx-deobf /app/bin/bypassx-deobf
-RUN chmod 0755 /app/bin/bypassx-deobf && /app/bin/bypassx-deobf --version
+RUN chmod 0755 /app/bin/bypassx-deobf \
+    && /app/bin/bypassx-deobf --version \
+    && python3 --version \
+    && node --input-type=module -e "import('./src/luraph15-ext.js').then(({probeExtEngine}) => { const p = probeExtEngine(); if (!p.available) { console.error(p.reason); process.exit(1); } })"
 ENV ENGINE_PATH=/app/bin/bypassx-deobf
 
 # Node/Python/Java family engines are vendored; optional .NET binaries are
