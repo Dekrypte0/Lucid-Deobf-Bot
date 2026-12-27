@@ -292,7 +292,46 @@ fn skip_ws(src: &[u8], mut p: usize) -> usize {
     p
 }
 
-/// Parses `string.char(<ints>)` starting at `i`. Returns (end index, bytes) on success.
+/// Parses one non-negative decimal, hex, or Luau binary byte literal.
+/// Overflow and values outside `string.char`'s byte range are clean misses.
+fn parse_char_byte(src: &[u8], start: usize) -> Option<(usize, u8)> {
+    let (base, mut p) = if src.get(start) == Some(&b'0')
+        && matches!(src.get(start + 1).copied(), Some(b'x' | b'X'))
+    {
+        (16u32, start + 2)
+    } else if src.get(start) == Some(&b'0')
+        && matches!(src.get(start + 1).copied(), Some(b'b' | b'B'))
+    {
+        (2u32, start + 2)
+    } else {
+        (10u32, start)
+    };
+    let digits_start = p;
+    let mut value = 0u32;
+    while p < src.len() {
+        let digit = match src[p] {
+            b'0'..=b'9' => u32::from(src[p] - b'0'),
+            b'a'..=b'f' => u32::from(src[p] - b'a' + 10),
+            b'A'..=b'F' => u32::from(src[p] - b'A' + 10),
+            _ => break,
+        };
+        if digit >= base {
+            break;
+        }
+        value = value.checked_mul(base)?.checked_add(digit)?;
+        if value > 255 {
+            return None;
+        }
+        p += 1;
+    }
+    if p == digits_start {
+        return None;
+    }
+    Some((p, value as u8))
+}
+
+/// Parses `string.char(<integer literals>)` starting at `i`.
+/// Returns (end index, bytes) on success.
 fn try_fold_string_char(src: &[u8], i: usize) -> Option<(usize, Vec<u8>)> {
     let mut p = skip_ws(src, i + b"string.char".len());
     if src.get(p) != Some(&b'(') {
@@ -306,19 +345,9 @@ fn try_fold_string_char(src: &[u8], i: usize) -> Option<(usize, Vec<u8>)> {
     }
     loop {
         p = skip_ws(src, p);
-        let start = p;
-        let mut val: u32 = 0;
-        while p < src.len() && src[p].is_ascii_digit() {
-            val = val * 10 + u32::from(src[p] - b'0');
-            p += 1;
-            if p - start > 3 {
-                return None;
-            }
-        }
-        if p == start || val > 255 {
-            return None;
-        }
-        bytes.push(val as u8);
+        let (next, value) = parse_char_byte(src, p)?;
+        p = next;
+        bytes.push(value);
         if bytes.len() > MAX_CHAR_ARGS {
             return None;
         }
@@ -385,7 +414,13 @@ fn encode_into(out: &mut Vec<u8>, bytes: &[u8], q: u8) {
         } else if (0x20..=0x7e).contains(&b) {
             out.push(b);
         } else {
-            out.extend_from_slice(format!("\\{b:03}").as_bytes());
+            // Avoid one `format!` allocation per escaped byte. Large encrypted
+            // string pools can contain millions of these; writing the three
+            // fixed-width decimal digits directly is substantially cheaper.
+            out.push(b'\\');
+            out.push(b'0' + b / 100);
+            out.push(b'0' + (b / 10) % 10);
+            out.push(b'0' + b % 10);
         }
     }
 }
@@ -434,13 +469,21 @@ mod tests {
     }
 
     #[test]
+    fn folds_decimal_hex_binary_and_leading_zero_byte_literals() {
+        let (out, st) = run("local s = string.char(0x41, 0b1000010, 0065)");
+        assert_eq!(out, "local s = (\"ABC\")");
+        assert_eq!(st.char_folds, 1);
+    }
+
+    #[test]
     fn does_not_fold_out_of_range_or_non_literal_args() {
         for src in [
             "string.char(256)",
-            "string.char(0x41)",
+            "string.char(0x)",
+            "string.char(0b102)",
             "string.char(a)",
             "string.char(65,)",
-            "string.char(0065)",
+            "string.char(99999999999999999999999999999999999999999999999999)",
         ] {
             let (out, st) = run(src);
             assert_eq!(out, src, "should not fold {src}");
