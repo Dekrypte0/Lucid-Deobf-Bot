@@ -697,9 +697,7 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
             stage('luraph15:ext:miss', 'vendored engine could not lift this layout');
           }
 
-          const h = isV15
-            ? (stage('luraph15:vm-lift-skipped', 'dedicated devirtualizer missed; preserve service RAM and continue to output fallback'), null)
-            : await runLift(inputPath, detected, stage);
+          const h = await runLift(inputPath, detected, stage);
           // v2.18.2 — Luraph v14.7 wire: the worker statically unwrapped the
           // base85+LZMA wire (VM interpreter source + program bytecode + full
           // constant pool).
@@ -1164,11 +1162,8 @@ async function tryHarvest(inputPath, detected, lang, stage, stages, t0, inBuffer
     } catch (e) {
       stage('luraph15:ext-miss', String(e?.message || e).slice(0, 140));
     }
-    // Luraph v15 misses must still return a static recovery report, but do not
-    // enter the generic worker here: on Render it previously caused the whole
-    // service to restart before any reply could be delivered.
-    stage('luraph15:vm-lift-skipped', 'using bounded static fallback to preserve the bot process');
-    return null;
+    // The dedicated emulator didn't match this layout; keep the bounded
+    // low-heap VM worker as the next best recovery attempt before static peel.
   }
   // v1.9.0: the lifting worker supersedes the plain harvester — it does
   // everything the harvester does (load()-chunk capture, string sinks) PLUS
@@ -1240,12 +1235,10 @@ async function runHarvest(inputPath, detected, stage) {
 async function runLift(inputPath, detected, stage) {
   stage('vm-lift', 'jailed VM run — chunk capture + state capture + behavioral opcode probing');
   try {
-    // Luraph v15 has already had the dedicated low-memory devirtualizer's
-    // first shot. Bound the generic fallback tightly on Render so a missed
-    // layout degrades to a static report instead of holding the bot for minutes.
-    const isLuraphV15 = (detected.id === 'luraph' || detected.id === 'tokrascript')
-      && /^v15/i.test(detected.version || '');
-    const timeoutMs = Math.min(CONFIG.engineTimeoutMs, isLuraphV15 ? 35_000 : 120_000);
+    // Dedicated Luraph recovery has already had first shot. Keep the generic
+    // jailed worker time-bounded; its child heap is capped separately to avoid
+    // OOM-killing the bot, and a clean miss continues to static output.
+    const timeoutMs = Math.min(CONFIG.engineTimeoutMs, 120_000);
     const h = await liftVM(inputPath, { timeoutMs });
     const nStrings = (h.strings || []).length;
     const nChunks = (h.chunks || []).length;
