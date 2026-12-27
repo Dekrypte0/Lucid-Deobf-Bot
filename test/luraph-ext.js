@@ -72,6 +72,17 @@ test('full bot pipeline: v15.1 fixture uses dedicated recovery before generic VM
   assert.match(result.code, /Instance\.new\("Folder"\)/);
 }, 90_000);
 
+test('full bot pipeline: unsupported v15 layout still returns bounded static output', async () => {
+  const { deobfuscate } = await import(pathToFileURL(path.join(root, 'src', 'pipeline.js')).href);
+  const source = Buffer.from('-- This file was protected using Luraph Obfuscator v15.1\nlocal k=123\nreturn function(x) return x+k end\n');
+  const result = await deobfuscate({ buffer: source, filename: 'unsupported-v15.lua' });
+  assert.equal(result.ok, true);
+  assert.ok(result.code.length > 0, 'must return a nonempty fallback artifact');
+  assert.ok(result.stages.some((s) => s.name === 'luraph15:vm-lift-skipped'));
+  assert.ok(result.stages.some((s) => s.name === 'static-peel:hit'));
+  assert.ok(!result.stages.some((s) => s.name === 'vm-lift'));
+}, 30_000);
+
 let failed = 0;
 for (const t of tests) {
   try {

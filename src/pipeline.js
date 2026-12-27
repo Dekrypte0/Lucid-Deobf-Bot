@@ -697,7 +697,9 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
             stage('luraph15:ext:miss', 'vendored engine could not lift this layout');
           }
 
-          const h = await runLift(inputPath, detected, stage);
+          const h = isV15
+            ? (stage('luraph15:vm-lift-skipped', 'dedicated devirtualizer missed; preserve service RAM and continue to output fallback'), null)
+            : await runLift(inputPath, detected, stage);
           // v2.18.2 — Luraph v14.7 wire: the worker statically unwrapped the
           // base85+LZMA wire (VM interpreter source + program bytecode + full
           // constant pool).
@@ -1158,10 +1160,15 @@ async function tryHarvest(inputPath, detected, lang, stage, stages, t0, inBuffer
           engine: await engine.probe(),
         };
       }
-      stage('luraph15:ext-miss', 'dedicated devirtualizer did not match this build; falling back to jailed capture');
+      stage('luraph15:ext-miss', 'dedicated devirtualizer did not match this build');
     } catch (e) {
       stage('luraph15:ext-miss', String(e?.message || e).slice(0, 140));
     }
+    // Luraph v15 misses must still return a static recovery report, but do not
+    // enter the generic worker here: on Render it previously caused the whole
+    // service to restart before any reply could be delivered.
+    stage('luraph15:vm-lift-skipped', 'using bounded static fallback to preserve the bot process');
+    return null;
   }
   // v1.9.0: the lifting worker supersedes the plain harvester — it does
   // everything the harvester does (load()-chunk capture, string sinks) PLUS
