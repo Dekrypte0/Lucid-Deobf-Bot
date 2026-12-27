@@ -11,7 +11,6 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnHardened } from './security.js';
-import { verifyCode } from './validate.js';
 import { logger } from './logger.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -49,7 +48,7 @@ async function astValid(source) {
     const result = await spawnHardened(LUAU_AST, [input], {
       cwd: VENDOR_ROOT,
       timeoutMs: 30_000,
-      maxBuffer: 16 * 1024 * 1024,
+      maxBuffer: 64 * 1024 * 1024,
       label: 'luraph-luau-ast-check',
     });
     return result.code === 0;
@@ -105,8 +104,8 @@ export async function runLuraphRust(sampleText, {
     try {
       const stat = await fsp.stat(outputPath);
       outputStat = { bytes: stat.size, isFile: stat.isFile() };
-      if (stat.isFile() && stat.size > 0 && stat.size <= 8 * 1024 * 1024) code = await fsp.readFile(outputPath, 'utf8');
-      else outputReadError = 'output is empty, not a regular file, or above 8 MiB';
+      if (stat.isFile() && stat.size > 0 && stat.size <= 32 * 1024 * 1024) code = await fsp.readFile(outputPath, 'utf8');
+      else outputReadError = 'output is empty, not a regular file, or above 32 MiB';
     } catch (e) {
       outputReadError = `${e?.code || 'ERROR'}: ${e?.message || e}`;
     }
