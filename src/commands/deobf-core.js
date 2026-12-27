@@ -62,34 +62,38 @@ export async function runDeobfJob(ctx, { commandName = 'deobf', forced = null } 
   );
 
   let att;
+  let progressStage = 'downloading input';
+  let progressAt = Date.now();
+  let progressUpdates = Promise.resolve();
+  const updateProgress = (force = false) => {
+    const now = Date.now();
+    if (!force && now - progressAt < 10_000) return;
+    progressAt = now;
+    const detail = progressStage.length > 120 ? `${progressStage.slice(0, 117)}…` : progressStage;
+    const filename = att?.filename || known || 'input';
+    progressUpdates = progressUpdates
+      .then(() => status.update(`⏳ <@${ctx.userId}> still working on \`${filename}\` (${secs()}) — ${detail}`))
+      .catch((e) => logger.warn({ err: String(e?.message || e) }, 'deobf progress update failed'));
+  };
+  const heartbeat = setInterval(() => updateProgress(true), 15_000);
+  heartbeat.unref?.();
   try {
     att = await getInputBuffer(ctx, { maxBytes: CONFIG.maxUploadBytes });
   } catch (e) {
+    clearInterval(heartbeat);
+    await progressUpdates;
     await status.update(`❌ <@${ctx.userId}> download failed (${secs()}) — details below.`);
     return ctx.send(errorReply('Download failed', String(e.message || e).slice(0, 300)));
   }
   if (att.error) {
+    clearInterval(heartbeat);
+    await progressUpdates;
     await status.update(`❌ <@${ctx.userId}> invalid input — details below.`);
     return ctx.send(errorReply('No input', att.error));
   }
   if (att.filename && att.filename !== known) {
     await status.update(`<@${ctx.userId}> deobfuscating Your Code (\`${att.filename}\`)${targeting}${queueHint} …`);
   }
-
-  let progressStage = 'starting analysis';
-  let progressAt = 0;
-  let progressUpdates = Promise.resolve();
-  const updateProgress = (force = false) => {
-    const now = Date.now();
-    if (!force && now - progressAt < 15_000) return;
-    progressAt = now;
-    const detail = progressStage.length > 120 ? `${progressStage.slice(0, 117)}…` : progressStage;
-    progressUpdates = progressUpdates
-      .then(() => status.update(`⏳ <@${ctx.userId}> still working on \`${att.filename}\` (${secs()}) — ${detail}`))
-      .catch((e) => logger.warn({ err: String(e?.message || e) }, 'deobf progress update failed'));
-  };
-  const heartbeat = setInterval(() => updateProgress(true), 30_000);
-  heartbeat.unref?.();
 
   try {
     const result = await deobfuscate({
@@ -98,6 +102,7 @@ export async function runDeobfJob(ctx, { commandName = 'deobf', forced = null } 
       forced,
       onStage: (name, detail) => {
         progressStage = detail ? `${name}: ${detail}` : name;
+        updateProgress();
       },
     });
     clearInterval(heartbeat);
