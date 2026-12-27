@@ -17,6 +17,7 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.join(here, '..');
 const sample = path.join(root, 'test', 'fixtures', 'luraph-v15-closure-maker-sample.lua');
 const hybrid = path.join(root, 'test', 'fixtures', 'luraph-v15.1-real-sample.lua');
+const linkedSample = path.join(root, 'test', 'fixtures', 'luraph-v15.1-cf96f658de290478.lua');
 
 const tests = [];
 const test = (name, fn) => tests.push({ name, fn });
@@ -81,6 +82,21 @@ test('full bot pipeline: unsupported v15 layout attempts jailed recovery then st
   assert.ok(result.stages.some((s) => s.name === 'vm-lift'), 'unknown v15 layouts should still get a jailed VM recovery attempt');
   assert.ok(result.stages.some((s) => s.name === 'static-peel:hit'), 'a fallback artifact must still be sent when dynamic recovery misses');
 }, 30_000);
+
+test('linked terrorlua cf96 sample: full pipeline prioritizes offline recovery and emits executable source', async () => {
+  if (!fs.existsSync(linkedSample)) this.skip();
+  const { deobfuscate } = await import(pathToFileURL(path.join(root, 'src', 'pipeline.js')).href);
+  const buffer = fs.readFileSync(linkedSample);
+  const result = await deobfuscate({ buffer, filename: path.basename(linkedSample) });
+  assert.equal(result.ok, true);
+  assert.equal(result.isFallback, undefined, 'must not return static inventory fallback');
+  assert.equal(result.verification.status, 'verified');
+  assert.ok(result.stages.some((s) => s.name === 'luraph15:ext-hit'));
+  assert.ok(result.code.length < buffer.length / 10, 'recovered source should be substantially smaller than wrapper');
+  assert.match(result.code, /Instance\.new\("Folder"\)/);
+  assert.match(result.code, /ScreenGui/);
+  assert.match(result.code, /Path2D/);
+}, 60_000);
 
 test('opaque Lua VM heuristic: large numeric dispatcher candidate is selected, ordinary code is not', async () => {
   const { isOpaqueLuaVmCandidate } = await import(pathToFileURL(path.join(root, 'src', 'pipeline.js')).href);

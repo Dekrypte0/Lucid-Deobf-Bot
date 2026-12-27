@@ -364,6 +364,43 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
       const route = pickRoute(detected, lang, buffer);
       stage('detect', `${detected.name} ${detected.version || ''} (${detected.confidence}%) → route ${route}${forcedSvc ? ` [forced via .${forced.tag}]` : ''}`);
 
+      // Run the dedicated offline v15 recovery before generic engines. On
+      // production hosts the generic sweep can consume most of the request
+      // budget before this known-good recovery is reached. Misses still fall
+      // through to the existing engine and jailed-VM chain.
+      const priorityLuraph15 = (detected.id === 'luraph' || detected.id === 'tokrascript')
+        && /^v15/i.test(detected.version || '') && lang === 'lua';
+      if (priorityLuraph15) {
+        stage('luraph15:ext-attempt', 'priority offline v15 recovery before generic engines');
+        try {
+          const { runExtDeobf } = await import('./luraph15-ext.js');
+          const ext = await runExtDeobf(working.toString('utf8'), {
+            timeoutMs: Math.min(Math.max(15_000, deadline - Date.now() - 5_000), 150_000),
+            version: detected.version,
+          });
+          if (ext?.code) {
+            stage('luraph15:ext-hit', `${ext.code.length} bytes — ${ext.how}`);
+            const post = postprocessFile('recovered.lua', Buffer.from(ext.code, 'utf8'));
+            return {
+              ok: true, code: post.data.toString('utf8'), binaryOutput: false,
+              outputBuffer: null, codeName: 'recovered.lua', detected, stages,
+              durationMs: Date.now() - t0, lang, verification: ext.verification,
+              originalSize: buffer.length, recoveredSize: post.data.length,
+              how: ext.phase === 'trace'
+                ? 'Luraph v15 devirtualization (offline behaviour-trace recovery)'
+                : 'Luraph v15 devirtualization (offline CFG+SSA full-source lift)',
+              partialNote: ext.phase === 'trace'
+                ? `Luraph ${detected.version}: executed statements recovered by offline behavior tracing; completeness depends on runtime paths exercised.`
+                : `Luraph ${detected.version}: source recovered by offline CFG+SSA devirtualization.`,
+              engine: await engine.probe(),
+            };
+          }
+          stage('luraph15:ext-miss', 'priority offline devirtualizer did not match; continuing generic recovery');
+        } catch (e) {
+          stage('luraph15:ext-miss', String(e?.message || e).slice(0, 120));
+        }
+      }
+
       // Dedicated static/hybrid engines for Fulcrum, Centurion v6, and Luraph v14.6–14.9
       if (detected.id === 'fulcrum' && hasFulcrum()) {
         stage('fulcrum', 'static CFF + minilua string decryption + SSA + CFG structuring');
@@ -658,7 +695,7 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
         try {
           // Fast path for Luraph v15: try vendored CFG+SSA/trace devirtualizer FIRST
           // (~10s) before burning up to 120s in Fengari vm-lift.
-          if (isV15) {
+          if (isV15 && !priorityLuraph15) {
             stage('luraph15:ext-attempt', 'vendored v15 devirtualizer (full-source lift)');
             let ext = null;
             try {
