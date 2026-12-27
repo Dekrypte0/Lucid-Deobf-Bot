@@ -100,7 +100,7 @@ export async function runLuraphRust(sampleText, {
     }
     const done = events.findLast((e) => e?.event === 'done') || null;
     const error = events.findLast((e) => e?.event === 'error') || null;
-    const unliftedDetails = lines
+    let unliftedDetails = lines
       .filter((line) => /lifting closure .* failed:/.test(line))
       .map((line) => line.replace(/\u001b\[[0-9;]*m/g, '').trim())
       .slice(-20);
@@ -114,6 +114,10 @@ export async function runLuraphRust(sampleText, {
       else outputReadError = 'output is empty, not a regular file, or above 32 MiB';
     } catch (e) {
       outputReadError = `${e?.code || 'ERROR'}: ${e?.message || e}`;
+    }
+    if (code) {
+      const markers = code.split(/\r?\n/).filter((line) => line.includes('devirt: could not lift closure:'));
+      if (markers.length) unliftedDetails = markers.slice(-20).map((line) => line.trim());
     }
     if (!code || code.includes('\0') || code === sampleText) {
       logger.warn({
