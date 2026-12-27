@@ -7,10 +7,10 @@ name: engine
 on:
   push:
     branches: [main, "arena/**"]
-    paths: ["engine/**", "vendor/external/2zvh-luraph/**", "src/luraph-rust.js", "src/pipeline.js", "test/luraph-rust.js", "Dockerfile", ".github/workflows/build-engine.yml"]
+    paths: ["engine/**", "vendor/external/2zvh-luraph/**", "src/luraph-rust.js", "src/pipeline.js", "test/luraph-rust.js", "test/fixtures/luraph-v15.1-*.lua", "Dockerfile", ".github/workflows/build-engine.yml"]
     tags: ["engine-v*"]
   pull_request:
-    paths: ["engine/**", "vendor/external/2zvh-luraph/**", "src/luraph-rust.js", "src/pipeline.js", "test/luraph-rust.js", "Dockerfile", ".github/workflows/build-engine.yml"]
+    paths: ["engine/**", "vendor/external/2zvh-luraph/**", "src/luraph-rust.js", "src/pipeline.js", "test/luraph-rust.js", "test/fixtures/luraph-v15.1-*.lua", "Dockerfile", ".github/workflows/build-engine.yml"]
   workflow_dispatch:
 
 permissions:
