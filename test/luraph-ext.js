@@ -83,7 +83,7 @@ test('full bot pipeline: unsupported v15 layout attempts jailed recovery then st
   assert.ok(result.stages.some((s) => s.name === 'static-peel:hit'), 'a fallback artifact must still be sent when dynamic recovery misses');
 }, 30_000);
 
-test('linked terrorlua cf96 sample: full pipeline prioritizes offline recovery and emits executable source', async () => {
+test('linked terrorlua cf96 sample: fast trace output is explicitly marked partial when execution aborts', async () => {
   if (!fs.existsSync(linkedSample)) this.skip();
   const { deobfuscate } = await import(pathToFileURL(path.join(root, 'src', 'pipeline.js')).href);
   const buffer = fs.readFileSync(linkedSample);
@@ -96,6 +96,7 @@ test('linked terrorlua cf96 sample: full pipeline prioritizes offline recovery a
   assert.match(result.code, /Instance\.new\("Folder"\)/);
   assert.match(result.code, /ScreenGui/);
   assert.match(result.code, /Path2D/);
+  assert.match(result.how || '', /partial behaviour trace/i);
   assert.match(result.partialNote || '', /Run status: aborted/i,
     'an emulator-aborted trace must be identified as partial, never advertised as full source');
 }, 60_000);
