@@ -13,7 +13,7 @@ for (const file of candidates) {
   if (!fs.existsSync(file)) continue;
   const input = fs.readFileSync(file, 'utf8');
   const started = Date.now();
-  const result = await runLuraphRust(input, { timeoutMs: 90_000, version: 'v15.1' });
+  const result = await runLuraphRust(input, { timeoutMs: 90_000, version: 'v15.1', verbose: true });
   assert.ok(result, `${file}: native Rust VM produced no valid output`);
   console.log(JSON.stringify({
     sample: path.basename(file),

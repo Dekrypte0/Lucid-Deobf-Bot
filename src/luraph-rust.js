@@ -67,6 +67,7 @@ async function astValid(source) {
 export async function runLuraphRust(sampleText, {
   timeoutMs = 70_000,
   version = 'v15.1',
+  verbose = false,
 } = {}) {
   const probe = probeLuraphRust();
   if (!probe.available) return null;
@@ -83,6 +84,7 @@ export async function runLuraphRust(sampleText, {
       '--budget', String(Math.max(12, Math.floor(timeoutS * 0.55))),
       '--max-runs', '8',
       '--devirt-rounds', '200',
+      ...(verbose ? ['--verbose'] : []),
       '--json',
     ];
     const proc = await spawnHardened(probe.binary, args, {
