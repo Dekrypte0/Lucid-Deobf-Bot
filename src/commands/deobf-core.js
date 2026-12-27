@@ -76,8 +76,32 @@ export async function runDeobfJob(ctx, { commandName = 'deobf', forced = null } 
     await status.update(`<@${ctx.userId}> deobfuscating Your Code (\`${att.filename}\`)${targeting}${queueHint} …`);
   }
 
+  let progressStage = 'starting analysis';
+  let progressAt = 0;
+  let progressUpdates = Promise.resolve();
+  const updateProgress = (force = false) => {
+    const now = Date.now();
+    if (!force && now - progressAt < 15_000) return;
+    progressAt = now;
+    const detail = progressStage.length > 120 ? `${progressStage.slice(0, 117)}…` : progressStage;
+    progressUpdates = progressUpdates
+      .then(() => status.update(`⏳ <@${ctx.userId}> still working on \`${att.filename}\` (${secs()}) — ${detail}`))
+      .catch((e) => logger.warn({ err: String(e?.message || e) }, 'deobf progress update failed'));
+  };
+  const heartbeat = setInterval(() => updateProgress(true), 30_000);
+  heartbeat.unref?.();
+
   try {
-    const result = await deobfuscate({ buffer: att.buffer, filename: att.filename, forced });
+    const result = await deobfuscate({
+      buffer: att.buffer,
+      filename: att.filename,
+      forced,
+      onStage: (name, detail) => {
+        progressStage = detail ? `${name}: ${detail}` : name;
+      },
+    });
+    clearInterval(heartbeat);
+    await progressUpdates;
     if (!result.ok) {
       bumpJob(false);
       recordDb(ctx, commandName, {
@@ -122,9 +146,13 @@ export async function runDeobfJob(ctx, { commandName = 'deobf', forced = null } 
     await status.update(`✅ <@${ctx.userId}> complete (${secs()})`);
     return ctx.send(successReply(result, paste, att.filename, att.sourceUrl, att.note));
   } catch (e) {
+    clearInterval(heartbeat);
+    await progressUpdates;
     bumpJob(false);
     logger.error({ err: String(e?.stack || e).slice(0, 500), cmd: commandName }, 'deobf: crashed');
-    await status.update(`❌ <@${ctx.userId}> unexpected error after ${secs()} — details below.`);
-    return ctx.send(errorReply('Unexpected error', String(e.message || e).slice(0, 500)));
+    await status.update(`❌ <@${ctx.userId}> job stopped after ${secs()} — details below.`);
+    return ctx.send(errorReply('Deobfuscation stopped', String(e.message || e).slice(0, 500)));
+  } finally {
+    clearInterval(heartbeat);
   }
 }

@@ -59,13 +59,22 @@ export function getQueueInfo() {
 async function withJobSlot(fn) {
   if (jobState.active >= CONFIG.maxConcurrent) {
     if (jobState.queue.length >= CONFIG.maxQueue) throw Object.assign(new Error('busy — too many jobs queued, try again shortly'), { code: 'busy' });
-    await new Promise((resolve) => jobState.queue.push({ resolve }));
+    await new Promise((resolve, reject) => {
+      const entry = { resolve, reject, timer: null };
+      entry.timer = setTimeout(() => {
+        const i = jobState.queue.indexOf(entry);
+        if (i !== -1) jobState.queue.splice(i, 1);
+        reject(Object.assign(new Error('job queue wait exceeded 60 seconds; retry shortly'), { code: 'busy' }));
+      }, 60_000);
+      entry.timer.unref?.();
+      jobState.queue.push(entry);
+    });
   }
   jobState.active += 1;
   try { return await fn(); } finally {
     jobState.active -= 1;
     const next = jobState.queue.shift();
-    if (next) next.resolve();
+    if (next) { clearTimeout(next.timer); next.resolve(); }
   }
 }
 
@@ -96,6 +105,7 @@ export async function deobfuscate({ buffer, filename = 'input.lua', hintId = nul
           hintId: i === 1 ? hintId : null,
           forced: i === 1 ? forced : null, // family pin applies to the first peel only
           onStage,
+          deadline: loopT0 + CONFIG.engineTimeoutMs,
         });
       } catch (e) {
         if (best) {
@@ -262,11 +272,14 @@ function annotateResidual(r, passes, res) {
  * Single peel pass — one detect → route → engine run → fallbacks cycle over
  * the CURRENT buffer. Returns the same result document as v2.3.0.
  */
-async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, forced = null, onStage = null }) {
+async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, forced = null, onStage = null, deadline = Infinity }) {
   const t0 = Date.now();
   return (async () => {
     const stages = [];
     const stage = (name, detail) => {
+      if (Date.now() >= deadline) {
+        throw Object.assign(new Error(`deobfuscation time budget exceeded (${Math.round(CONFIG.engineTimeoutMs / 1000)}s)`), { code: 'timeout' });
+      }
       stages.push({ name, detail });
       logger.info({ detail }, `stage: ${name}`);
       if (onStage) { try { onStage(name, detail); } catch { /* ignore */ } }
