@@ -375,7 +375,9 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
         try {
           const { runExtDeobf } = await import('./luraph15-ext.js');
           const ext = await runExtDeobf(working.toString('utf8'), {
-            timeoutMs: Math.min(Math.max(15_000, deadline - Date.now() - 5_000), 150_000),
+            // Never let a slow/mismatched vendor phase monopolize the whole
+            // request. Leave room for the bounded VM fallback and response.
+            timeoutMs: Math.min(Math.max(15_000, deadline - Date.now() - 10_000), 60_000),
             version: detected.version,
           });
           if (ext?.code) {
