@@ -100,14 +100,23 @@ export async function runLuraphRust(sampleText, {
     const done = events.findLast((e) => e?.event === 'done') || null;
     const error = events.findLast((e) => e?.event === 'error') || null;
     let code = null;
+    let outputStat = null;
+    let outputReadError = null;
     try {
       const stat = await fsp.stat(outputPath);
-      if (stat.size > 0 && stat.size <= 8 * 1024 * 1024) code = await fsp.readFile(outputPath, 'utf8');
-    } catch { /* no output on miss */ }
+      outputStat = { bytes: stat.size, isFile: stat.isFile() };
+      if (stat.isFile() && stat.size > 0 && stat.size <= 8 * 1024 * 1024) code = await fsp.readFile(outputPath, 'utf8');
+      else outputReadError = 'output is empty, not a regular file, or above 8 MiB';
+    } catch (e) {
+      outputReadError = `${e?.code || 'ERROR'}: ${e?.message || e}`;
+    }
     if (!code || code.includes('\0') || code === sampleText) {
       logger.warn({
         exitCode: proc.code,
         killed: proc.killed,
+        outputPath,
+        outputStat,
+        outputReadError,
         error: error?.message || null,
         events: events.filter((e) => e?.event === 'stage' || e?.event === 'done').slice(-8),
         stderr: String(proc.stderr || '').slice(-1800),
