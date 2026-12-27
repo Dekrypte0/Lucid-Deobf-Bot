@@ -12,6 +12,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnHardened } from './security.js';
 import { verifyCode } from './validate.js';
+import { logger } from './logger.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const VENDOR_ROOT = path.join(ROOT, 'vendor', 'external', '2zvh-luraph');
@@ -84,7 +85,16 @@ export async function runLuraphRust(sampleText, {
       const stat = await fsp.stat(outputPath);
       if (stat.size > 0 && stat.size <= 8 * 1024 * 1024) code = await fsp.readFile(outputPath, 'utf8');
     } catch { /* no output on miss */ }
-    if (!code || code.includes('\0') || code === sampleText) return null;
+    if (!code || code.includes('\0') || code === sampleText) {
+      logger.warn({
+        exitCode: proc.code,
+        killed: proc.killed,
+        error: error?.message || null,
+        events: events.filter((e) => e?.event === 'stage' || e?.event === 'done').slice(-8),
+        stderr: String(proc.stderr || '').slice(-1800),
+      }, 'native Luraph VM did not emit a source candidate');
+      return null;
+    }
     const verification = verifyCode(code, { lang: 'lua', filename: 'luraph-rust-vm.luau' });
     if (verification.status !== 'verified') return null;
     const runStatus = done?.trace ? 'trace-only' : 'devirtualized';
