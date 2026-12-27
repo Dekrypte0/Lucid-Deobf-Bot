@@ -25,8 +25,10 @@ for (const file of candidates) {
     how: result.how,
   }));
   assert.equal(result.verification.status, 'verified', `${file}: invalid emitted source`);
-  assert.equal(result.complete, true,
-    `${file}: wanted a complete CFG/SSA source lift, got ${result.how}`);
+  if (!result.complete) {
+    console.error(`INCOMPLETE_NATIVE_VM_RESULT ${JSON.stringify({ file, ...result, code: undefined })}`);
+    assert.fail(`${file}: wanted a complete CFG/SSA source lift, got ${result.how}`);
+  }
   assert.ok(result.code.length < input.length * 0.5,
     `${file}: candidate output is not materially devirtualized (${result.code.length}/${input.length})`);
 }
