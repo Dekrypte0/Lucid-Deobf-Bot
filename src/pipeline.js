@@ -1233,7 +1233,13 @@ async function runHarvest(inputPath, detected, stage) {
 async function runLift(inputPath, detected, stage) {
   stage('vm-lift', 'jailed VM run — chunk capture + state capture + behavioral opcode probing');
   try {
-    const h = await liftVM(inputPath, { timeoutMs: Math.min(CONFIG.engineTimeoutMs, 120_000) });
+    // Luraph v15 has already had the dedicated low-memory devirtualizer's
+    // first shot. Bound the generic fallback tightly on Render so a missed
+    // layout degrades to a static report instead of holding the bot for minutes.
+    const isLuraphV15 = (detected.id === 'luraph' || detected.id === 'tokrascript')
+      && /^v15/i.test(detected.version || '');
+    const timeoutMs = Math.min(CONFIG.engineTimeoutMs, isLuraphV15 ? 35_000 : 120_000);
+    const h = await liftVM(inputPath, { timeoutMs });
     const nStrings = (h.strings || []).length;
     const nChunks = (h.chunks || []).length;
     const hasSnap = Boolean(h.lift && h.lift.snap);
