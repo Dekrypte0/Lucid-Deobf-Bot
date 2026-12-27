@@ -82,8 +82,8 @@ export async function runLuraphRust(sampleText, {
       inputPath, '--output', outputPath,
       '--timeout', String(timeoutS),
       '--budget', String(Math.max(12, Math.floor(timeoutS * 0.55))),
-      '--max-runs', '5',
-      '--devirt-rounds', '16',
+      '--max-runs', '8',
+      '--devirt-rounds', '200',
       '--json',
     ];
     const proc = await spawnHardened(probe.binary, args, {

@@ -310,7 +310,7 @@ pub fn run(
     if runtime.live_fetch() && fs::metadata(&config.ppath)?.len() >= LARGE_DUMP {
         runtime.open(deadline);
     }
-    let max = i64::from(config.args.devirt_rounds).min(setting("DEVIRT_MAX_FULL_LIFTS", 6)?);
+    let max = i64::from(config.args.devirt_rounds).min(setting("DEVIRT_MAX_FULL_LIFTS", 12)?);
     let stall_limit = setting("DEVIRT_BLOCK_STALL", 3)?;
     let round_budget = setting::<f64>("DEVIRT_ROUND_BUDGET", 240.0)?;
     let start = Instant::now();
@@ -393,7 +393,10 @@ pub fn run(
             !new.is_empty() || !same_patches && !(requested.is_empty() && requests.is_empty());
         if round == max
             || settled && complete
-            || stall_limit > 0 && stalled >= stall_limit
+            // A flat lift score does not mean constants are exhausted. Keep
+            // cycling while the live decoder has new requests or changed
+            // patches; stopping here dropped strings discovered in later passes.
+            || stall_limit > 0 && stalled >= stall_limit && !more
             || settled && !learned && !more
         {
             break;
