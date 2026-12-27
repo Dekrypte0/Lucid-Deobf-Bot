@@ -25,7 +25,9 @@ import { spawnHardened } from './security.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const VENDOR_EXTERNAL = path.join(ROOT, 'vendor', 'external');
-const MAX_OUT_BYTES = 8 * 1024 * 1024;
+// Keep in step with the native Luraph bridge: valid devirtualized Luau can
+// expand well beyond its obfuscated input (large VM tables are verbose).
+const MAX_OUT_BYTES = 32 * 1024 * 1024;
 
 function extBinRoot() {
   return CONFIG.externalBinDir ? path.resolve(CONFIG.externalBinDir) : path.join(CONFIG.varDir, 'external-bin');
