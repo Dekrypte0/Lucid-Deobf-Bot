@@ -69,7 +69,16 @@ jobs:
         with:
           node-version: "22"
       - name: test vendored native VM lifter
-        run: cargo test --manifest-path vendor/external/2zvh-luraph/src/native/Cargo.toml --locked
+        run: |
+          set +e
+          cargo test --manifest-path vendor/external/2zvh-luraph/src/native/Cargo.toml --locked > "$RUNNER_TEMP/luraph-vm-test.log" 2>&1
+          rc=$?
+          cat "$RUNNER_TEMP/luraph-vm-test.log"
+          if [ "$rc" -ne 0 ]; then
+            echo '### Luraph VM build/test failure details' >> "$GITHUB_STEP_SUMMARY"
+            tail -100 "$RUNNER_TEMP/luraph-vm-test.log" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$rc"
       - name: build vendored native VM lifter
         working-directory: vendor/external/2zvh-luraph/src/native
         run: cargo build --locked --release
