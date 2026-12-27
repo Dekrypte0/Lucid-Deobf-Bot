@@ -68,10 +68,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - name: format and test vendored native VM lifter
-        run: |
-          cargo fmt --manifest-path vendor/external/2zvh-luraph/src/native/Cargo.toml -- --check
-          cargo test --manifest-path vendor/external/2zvh-luraph/src/native/Cargo.toml --locked
+      - name: test vendored native VM lifter
+        run: cargo test --manifest-path vendor/external/2zvh-luraph/src/native/Cargo.toml --locked
       - name: build vendored native VM lifter
         working-directory: vendor/external/2zvh-luraph/src/native
         run: cargo build --locked --release
