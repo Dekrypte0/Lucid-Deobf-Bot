@@ -471,7 +471,7 @@ mod tests {
     #[test]
     fn folds_decimal_hex_binary_and_leading_zero_byte_literals() {
         let (out, st) = run("local s = string.char(0x41, 0b1000010, 0065)");
-        assert_eq!(out, "local s = (\"ABC\")");
+        assert_eq!(out, "local s = (\"ABA\")");
         assert_eq!(st.char_folds, 1);
     }
 
