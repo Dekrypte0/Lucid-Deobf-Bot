@@ -22,6 +22,7 @@ for (const file of candidates) {
     complete: result.complete,
     functions: result.functions,
     unlifted: result.unlifted,
+    unliftedDetails: result.unliftedDetails,
     how: result.how,
   }));
   assert.equal(result.verification.status, 'verified', `${file}: invalid emitted source`);

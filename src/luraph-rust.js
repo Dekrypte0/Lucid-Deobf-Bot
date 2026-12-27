@@ -98,6 +98,10 @@ export async function runLuraphRust(sampleText, {
     }
     const done = events.findLast((e) => e?.event === 'done') || null;
     const error = events.findLast((e) => e?.event === 'error') || null;
+    const unliftedDetails = lines
+      .filter((line) => /lifting closure .* failed:/.test(line))
+      .map((line) => line.replace(/\u001b\[[0-9;]*m/g, '').trim())
+      .slice(-20);
     let code = null;
     let outputStat = null;
     let outputReadError = null;
@@ -137,6 +141,7 @@ export async function runLuraphRust(sampleText, {
       phase: done?.trace ? 'trace' : 'devirt',
       functions: Number(done?.functions || 0),
       unlifted: Number(done?.unlifted || 0),
+      unliftedDetails,
       runStatus,
       error: error?.message || null,
       elapsedMs,
