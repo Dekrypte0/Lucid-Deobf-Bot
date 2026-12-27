@@ -1122,14 +1122,28 @@ async function chunkArtifactResult(art, h, detected, stages, t0, inBuffer, lang,
   };
 }
 
+export function isOpaqueLuaVmCandidate(buffer) {
+  if (!Buffer.isBuffer(buffer) || buffer.length < 128 * 1024) return false;
+  const sample = buffer.subarray(0, Math.min(buffer.length, 512 * 1024)).toString('latin1');
+  const numeric = (sample.match(/(?:\b\d{5,}\b|\b0[xX][\da-fA-F]{3,}\b|\b0[bB][01]{8,}\b)/g) || []).length;
+  const locals = (sample.match(/\blocal\s+[A-Za-z_]\w{0,3}\b/g) || []).length;
+  const shortAssignments = (sample.match(/[;,]\s*[A-Za-z_]\w{0,2}\s*=/g) || []).length;
+  const vmShape = /\b(?:while|repeat|setmetatable|loadstring|buffer\.)\b/.test(sample);
+  return numeric >= 100 && locals + shortAssignments >= 80 && (vmShape || numeric >= 300);
+}
+
 async function tryHarvest(inputPath, detected, lang, stage, stages, t0, inBuffer, filename) {
   const eligible = (lang === 'lua' && HARVEST_ELIGIBLE.has(detected.id)) || lang === 'unknown';
   if (!eligible) return null;
-  // Luraph v15 has a dedicated offline devirtualizer. Run it before the
-  // generic VM lifter so small Render instances don't spend their memory
-  // budget probing the same loader first.
-  if ((detected.id === 'luraph' || detected.id === 'tokrascript') && /^v15/i.test(detected.version || '')) {
-    stage('luraph15:ext-attempt', 'dedicated offline v15 devirtualizer before generic VM capture');
+  const knownLuraph15 = (detected.id === 'luraph' || detected.id === 'tokrascript') && /^v15/i.test(detected.version || '');
+  // Bannerless, dense numeric Lua VMs get a cautious Luraph attempt too. The
+  // source is still handled inside the dedicated offline emulator; this is a
+  // family candidate, not a confident detector claim.
+  const opaqueLuraphCandidate = detected.id === 'unknown' && isOpaqueLuaVmCandidate(inBuffer);
+  if (knownLuraph15 || opaqueLuraphCandidate) {
+    stage('luraph15:ext-attempt', opaqueLuraphCandidate
+      ? 'opaque Lua VM heuristic matched; trying dedicated offline v15 recovery'
+      : 'dedicated offline v15 devirtualizer before generic VM capture');
     try {
       const { runExtDeobf } = await import('./luraph15-ext.js');
       const ext = await runExtDeobf(inBuffer.toString('utf8'), {

@@ -82,6 +82,15 @@ test('full bot pipeline: unsupported v15 layout attempts jailed recovery then st
   assert.ok(result.stages.some((s) => s.name === 'static-peel:hit'), 'a fallback artifact must still be sent when dynamic recovery misses');
 }, 30_000);
 
+test('opaque Lua VM heuristic: large numeric dispatcher candidate is selected, ordinary code is not', async () => {
+  const { isOpaqueLuaVmCandidate } = await import(pathToFileURL(path.join(root, 'src', 'pipeline.js')).href);
+  assert.equal(isOpaqueLuaVmCandidate(Buffer.from('local x=1; return x')), false);
+  const lines = ['while true do'];
+  for (let i = 0; i < 7000; i += 1) lines.push(`local a=${1234567 + i}; a=a+1;`);
+  lines.push('end');
+  assert.equal(isOpaqueLuaVmCandidate(Buffer.from(lines.join('\\n'))), true);
+}, 10_000);
+
 let failed = 0;
 for (const t of tests) {
   try {
