@@ -400,10 +400,10 @@ impl Lifter<'_, '_> {
             return unsupported("symbolic key store into a concrete VM table");
         }
         if is_code {
-            if value.is_sym() {
-                self.out.clear();
-                return unsupported("symbolic value store into proto array");
-            }
+            // Proto arrays can be populated through symbolic writes while the
+            // loader decodes them. Preserve the expression in the abstract
+            // table; only a later use that truly needs a concrete opcode or
+            // constant should stop that path.
             self.mutated = true;
         }
         let Some(key) = Key::of(&key)? else {
