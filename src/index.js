@@ -231,10 +231,20 @@ client.on(Events.InteractionCreate, async (interaction) => {
   // Acknowledge before option parsing, cache lookups, and dispatch. Discord
   // expires an interaction after 3 seconds; even context construction can
   // throw or be delayed, so it must happen only after this ACK.
+  logger.info({ cmd: interaction.commandName, interactionId: interaction.id }, 'slash command received');
   try {
     await interaction.deferReply();
+    logger.debug({ cmd: interaction.commandName, interactionId: interaction.id }, 'slash command acknowledged');
   } catch (e) {
-    logger.error({ err: String(e?.stack || e).slice(0, 600), cmd: interaction.commandName }, 'slash command acknowledgement failed');
+    logger.error({ err: String(e?.stack || e).slice(0, 600), cmd: interaction.commandName, interactionId: interaction.id }, 'slash command acknowledgement failed');
+    // If the defer failed before Discord accepted it, make one direct reply
+    // attempt so a transient ACK failure is visible instead of a silent timeout.
+    try {
+      await interaction.reply({ content: 'I could not start that command. Please try again in a moment.', ephemeral: true });
+    } catch (replyError) {
+      logger.warn({ err: String(replyError?.message || replyError).slice(0, 300), cmd: interaction.commandName, interactionId: interaction.id }, 'slash command direct acknowledgement fallback failed');
+      await interaction.channel?.send({ content: `<@${interaction.user.id}> I could not acknowledge that command. Please try again shortly.`, allowedMentions: { users: [interaction.user.id] } }).catch(() => {});
+    }
     return;
   }
 
