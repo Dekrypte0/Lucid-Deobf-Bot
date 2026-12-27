@@ -7,8 +7,15 @@ RUN cargo build --locked --release
 
 # Bot runtime and vendored family-specific adapters.
 FROM node:22-slim
+# The dedicated Luraph v15 recovery bridge invokes Python 3. Without it the
+# probe silently disables the working offline devirtualizer in production and
+# the request falls through to slow generic engines until the global timeout.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends python3 \
+    && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
-ENV NODE_ENV=production
+ENV NODE_ENV=production \
+    PYTHON_BIN=python3
 
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev --no-audit --no-fund --ignore-scripts
