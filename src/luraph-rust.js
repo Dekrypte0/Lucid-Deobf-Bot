@@ -116,7 +116,7 @@ export async function runLuraphRust(sampleText, {
       outputReadError = `${e?.code || 'ERROR'}: ${e?.message || e}`;
     }
     if (code) {
-      const markers = code.split(/\r?\n/).filter((line) => line.includes('devirt: could not lift closure:'));
+      const markers = code.split(/\r?\n/).filter((line) => line.includes('error(') && line.includes('devirt:'));
       if (markers.length) unliftedDetails = markers.slice(-20).map((line) => line.trim());
     }
     if (!code || code.includes('\0') || code === sampleText) {
