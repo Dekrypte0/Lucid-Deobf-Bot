@@ -19,6 +19,7 @@ import { describe as dbDescribe } from './db.js';
 import { handleDashboard, initDashboardContext } from './dashboard.js';
 import { prettyEngine } from './pretty.js';
 import { probeExtEngine } from './luraph15-ext.js';
+import { unluauStatus } from './unluau.js';
 
 const startedAt = Date.now();
 const state = {
@@ -65,6 +66,7 @@ function healthJson() {
     discordReady: state.discordReady,
     engine: state.engine,
     luraphExt: extStatus(),
+    unluau: unluauStatus(),
     db: dbDescribe(),
     jobs: {
       total: state.jobs.total,
@@ -100,6 +102,7 @@ a{color:#a78bfa}
 <div class="row"><span class="k">Discord</span>${h.discordReady ? '<span class="badge up">connected</span>' : '<span class="badge down">connecting…</span>'}</div>
 <div class="row"><span class="k">Engine</span>${h.engine.available ? `<span class="badge up">${prettyEngine(h.engine.version) || 'ready'}</span>` : '<span class="badge down">unavailable</span>'}</div>
 <div class="row"><span class="k">Luraph v15 ext</span>${h.luraphExt.available ? `<span class="badge up">ready${h.luraphExt.pythonVersion ? ` (py ${h.luraphExt.pythonVersion})` : ''}</span>` : `<span class="badge down">${h.luraphExt.reason || 'unavailable'}</span>`}</div>
+<div class="row"><span class="k">Unluau (Luau bc)</span>${h.unluau.available ? `<span class="badge up">ready (${h.unluau.binary})</span>` : `<span class="badge down">${h.unluau.reason || 'unavailable'}</span>`}</div>
 <div class="row"><span class="k">Version</span><span>v${h.version}</span></div>
 <div class="row"><span class="k">Uptime</span><span>${Math.floor(h.uptimeS / 60)}m ${h.uptimeS % 60}s</span></div>
 <div class="row"><span class="k">Jobs</span><span>${h.jobs.ok} ok / ${h.jobs.fail} failed (total ${h.jobs.total})</span></div>

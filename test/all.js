@@ -45,6 +45,8 @@ const SUITES = [
   { name: 'engine-legacy.js', timeoutMs: 120_000 },      // v0.1.0 bot adapter: deobfuscate translation + echo rejection
   { name: 'time-budget.js', timeoutMs: 120_000 },        // budget-exhaustion fallback never throws "time budget exceeded"
   { name: 'honesty.js', timeoutMs: 120_000 },            // false "Full Recovery" guards: accuracy gates + honest replies + ext probe (v2.28.0)
+  { name: 'v2.29.js', timeoutMs: 180_000 },              // clean-input fast path + result cache + legacy sweep skip/terminal peel (v2.29.0)
+  { name: 'families-v229.js', timeoutMs: 180_000 },      // full family coverage: leakd/aqua/goofyscator-v11/unluau + pinned aliases (v2.29.0)
 ];
 
 let failed = 0;

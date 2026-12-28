@@ -36,13 +36,20 @@ import { runPorted, portedFamilyFor, PORTED_FIRST } from './ported.js';
 import { runExternal, externalEngineFor, EXTERNAL_FIRST } from './external-engines.js';
 import { liftFromHarvest } from './vm-lift.js';
 import { jteDecompile, isLuauBytecode, isLuaBytecode, jteBinaryPresent } from './jte-lift.js';
+import { unluauDecompile, isUnluauInput, unluauStatus } from './unluau.js';
 import { liftFlatContainer, looksLikeFlatContainer } from './luraph-flat.js';
+import { findWireBlobs, unwrapV14Wire, extractV14Pool } from './luraph14-wire.js';
 import { residualObfuscation, detectLayers, peelSummary } from './layers.js';
 import { makeReadableLua, makeReadableJs, readabilityScore } from './readable.js';
 // AntiTamper V2 (v2.15.0): static defuse tier + reply-facing summary
 import { neutralize as atNeutralize, defuseSummary } from './antitamper/index.js';
 import * as atEvidence from './antitamper/evidence.js';
 import { finalizeReadable } from './finalize.js';
+import { isCleanSource } from './clean-input.js';
+import {
+  cacheKeyFor, cacheGet, cacheSet, cacheInflightGet, cacheInflightSet, cacheInflightDelete,
+  cloneResult,
+} from './result-cache.js';
 
 // v2.4.0 "Total Deobf": the pipeline is a PEEL LOOP. Each pass strips one
 // obfuscation layer (VM, escrow, string-array, loader wrapper — whatever the
@@ -84,8 +91,46 @@ async function withJobSlot(fn) {
  * Repeatedly runs the single-pass core until the recovered code stops looking
  * obfuscated (or passes stop making progress), stacking a layer report:
  * { ok, code, layers[], inputLayers, layerSummary, readability, ... }
+ *
+ * v2.29.0: content-addressed LRU cache (result-cache.js) serves repeat uploads
+ * instantly and de-duplicates concurrent identical jobs. The key includes
+ * buffer hash + filename + hintId + forced family, so pinned/family-specific
+ * results never collide; progress observers simply get a cache-hit stage.
  */
-export async function deobfuscate({ buffer, filename = 'input.lua', hintId = null, forced = null, onStage = null }) {
+export async function deobfuscate(args = {}) {
+  // The effective timeout is part of the cache identity: the same bytes run
+  // under a different budget (tests, callers overriding CONFIG) must not share
+  // a cached result.
+  const key = cacheKeyFor({ ...args, timeoutMs: CONFIG.engineTimeoutMs });
+  if (!key) return deobfuscateCore(args);
+  const notifyHit = () => { try { args.onStage?.('cache-hit', 'identical input - serving cached result'); } catch { /* ignore */ } };
+  const hit = cacheGet(key);
+  if (hit) {
+    const copy = cloneResult(hit);
+    copy.cacheHit = true;
+    notifyHit();
+    return copy;
+  }
+  const pending = cacheInflightGet(key);
+  if (pending) {
+    const copy = cloneResult(await pending);
+    copy.cacheHit = true;
+    notifyHit();
+    return copy;
+  }
+  const run = deobfuscateCore(args).then((result) => {
+    if (result && result.ok) cacheSet(key, cloneResult(result));
+    return result;
+  });
+  cacheInflightSet(key, run);
+  try {
+    return cloneResult(await run);
+  } finally {
+    cacheInflightDelete(key);
+  }
+}
+
+async function deobfuscateCore({ buffer, filename = 'input.lua', hintId = null, forced = null, onStage = null }) {
   const staticLayers = detectLayers(buffer);
   const layerStack = [];
   const mergedStages = [];
@@ -145,6 +190,16 @@ export async function deobfuscate({ buffer, filename = 'input.lua', hintId = nul
       // Plain-code exit: this layer's output shows no obfuscation signals —
       // the stack is fully peeled, no further passes needed.
       if (res && !res.obfuscated) break;
+
+      // A fallback (static-peel inventory) report is terminal: re-peeling a
+      // generated report cannot recover more source and only burns another
+      // full engine + VM-lift pass.
+      if (r.isFallback) break;
+
+      // A statically unwrapped v14 wire chunk is terminal too: the delivered
+      // artifact is the loader's own VM-interpreter chunk, so re-peeling it
+      // with generic static lanes only burns time and noise.
+      if (r.terminal) break;
 
       const peelable = !r.binaryOutput && r.code && r.code.trim().length > 0
         && Date.now() - loopT0 < CONFIG.engineTimeoutMs - 5_000;
@@ -296,6 +351,13 @@ export function parseLuraphVersion(version) {
   return { major: Number(m[1]), minor: m[2] === undefined ? 0 : Number(m[2]) };
 }
 
+/** True for GoofyScator builds whose captured version is V11 or newer — the
+ *  vendored 6-Pack devirtualizer only accepts V10 layouts. */
+export function isGoofyV11(version) {
+  const m = /^v?(\d+)/i.exec(String(version || '').trim());
+  return Boolean(m && Number(m[1]) >= 11);
+}
+
 /** True when the detected Luraph major is >= 15 (v15.x and any future major
  *  take the dedicated v15 recovery lane first; engines miss honestly). */
 export function isLuraphV15Plus(version) {
@@ -368,6 +430,20 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
       }
     }
 
+    // v2.29.0: GoofyScator V11+ builds carry a newer VM layout the vendored
+    // V10 devirtualizer rejects (discovery pins version === 'V10'). Route
+    // them to the dedicated honest best-effort lane instead of a known miss.
+    if (detection.best?.service?.id === 'goofyscator' && isGoofyV11(detection.best.version)) {
+      const svc = serviceById('goofyscator_v11');
+      if (svc) {
+        detection.best = {
+          ...detection.best,
+          service: svc,
+          evidence: [...(detection.best.evidence || []), `GoofyScator ${detection.best.version} header`],
+        };
+      }
+    }
+
     // Per-service commands (.lph, .ms3, .goofy, …): pin the family the user
     // explicitly asked for. A strong auto-hit on an ACCEPTED sibling family
     // (MoonSec V1 under .ms3, WeAreDevs under .prom) stays — version/sub-family
@@ -380,7 +456,9 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
         score: 100,
         confidence: 99,
         evidence: [`forced via .${forced.tag} command`],
-        version: sameFamily ? (detection.best?.version ?? null) : null,
+        // Explicit version pins (e.g. .luraph_v15_2 → 'v15.2') let bannerless
+        // builds hit their dedicated lane; otherwise keep the detected version.
+        version: forced?.version || (sameFamily ? (detection.best?.version ?? null) : null),
       };
     }
 
@@ -390,6 +468,47 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
     // makes the heuristic return 'unknown'. A confident Lua-family detection
     // is stronger evidence than that head-only guess.
     if (lang === 'unknown' && detection.best?.service?.lang === 'lua') lang = 'lua';
+
+    // v2.29.0 clean-input fast path: already-readable, syntax-verified Lua/JS
+    // with zero family/residual evidence is returned verbatim — no AntiTamper,
+    // temp file, engine sweep or jailed VM run. Pinned family requests still
+    // take the normal lanes. Tiny Lua snippets (e.g. `print("hi")`) often come
+    // back as `unknown` from the head-window guess, so parse-verify them as Lua.
+    if (!forced && !hintId && (lang === 'lua' || lang === 'js' || lang === 'unknown')) {
+      const cleanCandidates = lang === 'unknown' ? ['lua'] : [lang];
+      for (const cleanLang of cleanCandidates) {
+        const clean = isCleanSource(buffer, { lang: cleanLang, filename, detection });
+        if (!clean) continue;
+        lang = clean.lang;
+        stage('clean-input', `already-readable ${lang} source — no obfuscation signals (syntax verified)`);
+        return {
+          ok: true,
+          cleanInput: true,
+          code: clean.text,
+          binaryOutput: false,
+          outputBuffer: null,
+          codeName: lang === 'js' ? 'clean.js' : 'clean.lua',
+          detected: {
+            id: 'unknown',
+            name: 'No obfuscation detected',
+            version: null,
+            confidence: 0,
+            tier: null,
+            evidence: [],
+            candidates: [],
+          },
+          stages,
+          durationMs: Date.now() - t0,
+          lang,
+          verification: clean.verification,
+          originalSize: buffer.length,
+          recoveredSize: buffer.length,
+          how: `clean input — ${lang === 'js' ? 'JavaScript' : 'Lua'} source already readable (no obfuscation detected)`,
+          partialNote: 'No obfuscation was detected: the input already parses as clean source with zero obfuscation signals. It is returned verbatim (with the standard Lucid heading).',
+          engine: null,
+        };
+      }
+    }
 
     // ---- AntiTamper V2: static defuse tier (v2.15.0) ------------------------
     // Kill switches (LPH_CRASH / LPH_PRECHECK validators, fingerprint-gated
@@ -484,6 +603,74 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
       const route = pickRoute(detected, lang, buffer);
       stage('detect', `${detected.name} ${detected.version || ''} (${detected.confidence}%) → route ${route}${forcedSvc ? ` [forced via .${forced.tag}]` : ''}`);
 
+      // v2.29.0: Unluau lane — Luau bytecode uploads (RSB1 container or raw
+      // Luau chunk) decompile through Unluau.CLI when the binary is dropped
+      // into deobfuscators/unluau/dist/; jte is the fallback, and when both
+      // are missing the raw bytecode is delivered as an honest binary artifact.
+      if (detected.id === 'unluau' || (forced?.id === 'unluau' && isUnluauInput(buffer))) {
+        const uBudget = Math.max(1_000, laneBudget(60_000, 10_000));
+        const u = await unluauDecompile(buffer, { timeoutMs: uBudget }).catch(() => null);
+        if (u && u.ok && u.code && u.code.length > 8) {
+          const post = postprocessFile('recovered.lua', Buffer.from(u.code, 'utf8'));
+          const v = verifyCode(post.data.toString('utf8'), { lang: 'lua', filename: 'recovered.lua' });
+          stage('unluau-decompile', `${buffer.length}-byte Luau bytecode → ${post.data.length}-byte source (${u.how})${v.status === 'verified' ? ', syntax verified' : ''}`);
+          return {
+            ok: true,
+            code: post.data.toString('utf8'),
+            binaryOutput: false,
+            outputBuffer: null,
+            codeName: 'recovered.lua',
+            detected, stages, durationMs: Date.now() - t0, lang,
+            verification: v,
+            originalSize: buffer.length,
+            recoveredSize: post.data.length,
+            how: `Luau bytecode decompiled to source (${u.how})`,
+            partialNote: `Input was ${buffer.length} bytes of compiled Luau bytecode (not source). It was decompiled to readable Lua with ${u.how}${v.status === 'verified' ? ' and syntax-verified' : '; syntax verification was not available'}.`,
+            engine: await engine.probe(),
+          };
+        }
+        const uMiss = (u && u.note) || 'Unluau.CLI unavailable or produced no output';
+        stage('unluau-decompile:miss', uMiss);
+        if (isLuauBytecode(buffer)) {
+          const jte = await jteDecompile(buffer, { deobfuscate: true, flatten: true, timeoutMs: Math.max(1_000, laneBudget(30_000, 8_000)) }).catch(() => null);
+          if (jte && jte.ok && jte.code && jte.code.length > 24) {
+            const post = postprocessFile('recovered.lua', Buffer.from(jte.code, 'utf8'));
+            const v = verifyCode(post.data.toString('utf8'), { lang: 'lua', filename: 'recovered.lua' });
+            stage('jte-decompile', `${buffer.length}-byte Luau bytecode → ${post.data.length}-byte source (${jte.how})${v.status === 'verified' ? ', syntax verified' : ''}`);
+            return {
+              ok: true,
+              code: post.data.toString('utf8'),
+              binaryOutput: false,
+              outputBuffer: null,
+              codeName: 'recovered.lua',
+              detected, stages, durationMs: Date.now() - t0, lang,
+              verification: v,
+              originalSize: buffer.length,
+              recoveredSize: post.data.length,
+              how: `Luau bytecode decompiled to source (${jte.how})`,
+              partialNote: `Input was ${buffer.length} bytes of compiled Luau bytecode (not source). Unluau.CLI was unavailable (${uMiss}); the jte decompiler produced the source${v.status === 'verified' ? ' and it syntax-verified' : ''}.`,
+              engine: await engine.probe(),
+            };
+          }
+          stage('jte-decompile:miss', (jte && jte.note) || 'unavailable');
+        }
+        stage('unluau:raw-bytecode', 'delivering the bytecode artifact with no decompiler available');
+        return {
+          ok: true,
+          code: '',
+          binaryOutput: true,
+          outputBuffer: buffer,
+          codeName: 'recovered-luau.luac',
+          detected, stages, durationMs: Date.now() - t0, lang,
+          verification: { status: 'unverifiable', lang: 'bytecode', detail: 'Luau bytecode input — delivered as a binary artifact (no decompiler available)' },
+          originalSize: buffer.length,
+          recoveredSize: buffer.length,
+          how: 'Luau bytecode input — no decompiler available (raw bytecode delivered)',
+          partialNote: `Input is ${buffer.length} bytes of Luau bytecode, not source. Unluau.CLI could not decompile it (${uMiss}) and the jte fallback produced no source. The raw bytecode is attached; drop Unluau.CLI(.exe) into deobfuscators/unluau/dist/ (or set UNLUAU_BIN) and retry to get readable Lua.`,
+          engine: await engine.probe(),
+        };
+      }
+
       // Luraph replica flat-container lift: the platform's supplied obfuscator
       // lowers standard Luau bytecode to a flat VM container inside the usual
       // two-LPH wire. Translate the VM words back to a standard Luau v14 chunk
@@ -543,6 +730,58 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
           }
         } else {
           stage('luraph-flat:miss', 'time budget reached — lane skipped');
+        }
+      }
+
+      // v2.29.0 static Luraph v14 wire fast path: a v14 wire loader embeds its
+      // payload as two base85+LZMA blobs with the exact `LPH:` + `LPH?` magics.
+      // Decoding them in pure JS takes ~150ms — the same decrypted chunk the
+      // jailed VM captures at load(). Without this lane the pipeline ran the
+      // Python hybrid lifter for 30s+ first (which only re-emits this chunk)
+      // and then a jailed VM run. Deliver the verified chunk + pool count now.
+      if (lang === 'lua'
+        && !((detected.id === 'luraph' || detected.id === 'tokrascript') && isLuraphV15Plus(detected.version))
+        && (detected.id === 'luraph' || detected.id === 'tokrascript' || detected.id === 'unknown')) {
+        try {
+          const srcText = working.toString('utf8');
+          const blobs = findWireBlobs(srcText);
+          const isV14Wire = blobs.length === 2
+            && blobs[0].text.startsWith('LPH:')
+            && blobs[1].text.startsWith('LPH?');
+          if (isV14Wire) {
+            const wire = unwrapV14Wire(srcText);
+            if (wire && !wire.error && wire.vmChunk && wire.vmChunk.length > 1000 && wire.data && wire.data.length > 1000) {
+              const vmSource = Buffer.from(wire.vmChunk).toString('latin1');
+              const art = classifyChunk(vmSource);
+              if (art && art.kind === 'source') {
+                let poolCount = 0;
+                try { poolCount = extractV14Pool(wire.data || new Uint8Array(0)).strings.length; } catch { /* pool optional */ }
+                const verification = verifyCode(art.code, { lang: 'lua', filename: 'recovered.lua' });
+                if (verification.status === 'verified') {
+                  const dataBytes = wire.data ? wire.data.length : 0;
+                  stage('luraph14-wire:hit', `${art.code.length}B decrypted VM chunk + ${poolCount} pool strings (static base85+LZMA, ${dataBytes}B bytecode)`);
+                  return {
+                    ok: true,
+                    code: art.code,
+                    binaryOutput: false,
+                    outputBuffer: null,
+                    codeName: 'recovered.lua',
+                    detected, stages, durationMs: Date.now() - t0, lang,
+                    verification,
+                    originalSize: buffer.length,
+                    recoveredSize: art.code.length,
+                    how: `Luraph ${detected.version || 'v14'} wire unwrapped statically — decrypted VM chunk (base85+LZMA)${poolCount ? ` + ${poolCount}-string constant pool` : ''}`,
+                    isPartial: true,
+                    terminal: true,
+                    partialNote: `Wire decoded without executing the sample: the loader's payload chunk (${art.code.length} chars of Lua${art.lang === 'luau' ? '/Luau syntax normalized for delivery' : ''}) is recovered verbatim, together with a ${poolCount}-string constant pool in the ${dataBytes}-byte bytecode stream. This is the chunk the loader hands to loadstring(), compiled from the VM interpreter source — the protected program's own instructions are not lifted to source, so treat it as partial.`,
+                    engine: await engine.probe(),
+                  };
+                }
+              }
+            }
+          }
+        } catch (e) {
+          stage('luraph14-wire:miss', String(e?.message || e).slice(0, 120));
         }
       }
 
@@ -680,10 +919,12 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
             }
             stage('luraph15:ext-hit', `${ext.code.length} bytes — ${ext.how}`);
             const post = postprocessFile('recovered.lua', Buffer.from(ext.code, 'utf8'));
+            const postCode = post.data.toString('utf8');
+            const verification = verifyCode(postCode, { lang: 'lua', filename: 'recovered.lua' });
             return {
-              ok: true, code: post.data.toString('utf8'), binaryOutput: false,
+              ok: true, code: postCode, binaryOutput: false,
               outputBuffer: null, codeName: 'recovered.lua', detected, stages,
-              durationMs: Date.now() - t0, lang, verification: ext.verification,
+              durationMs: Date.now() - t0, lang, verification,
               originalSize: buffer.length, recoveredSize: post.data.length,
               how: ext.phase === 'trace'
                 ? (ext.complete
@@ -768,7 +1009,13 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
         // Bound this lane to half the engine budget: a miss must leave room
         // for the jailed VM capture lane (which recovers v14.8 at load()).
         const l14x = await deobfuscateLuraph14x(working.toString('utf8'), { version: detected.version, filename, timeoutMs: l14xBudget });
-        if (l14x && l14x.ok && l14x.code) {
+        // v2.29.0 honesty+quality gate: a hybrid lift whose output does not
+        // parse as Lua is not deliverable "recovered source". Reject the hit
+        // and let the remaining lanes (chunk-capture / static peel) supply a
+        // syntax-verified artifact instead of shipping a broken 58KB blob.
+        if (l14x && l14x.ok && l14x.code && l14x.verification?.status === 'failed') {
+          stage('luraph14x:rejected', `${l14x.code.length} bytes failed Lua syntax verification (${String(l14x.verification.detail || '').slice(0, 90)}) — falling through`);
+        } else if (l14x && l14x.ok && l14x.code) {
           stage('luraph14x:hit', `${l14x.code.length} bytes — ${l14x.how}`);
           return {
             ok: true,
@@ -1058,14 +1305,15 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
               const post = postprocessFile('recovered.lua', Buffer.from(ext.code, 'utf8'));
               if (outcome.workDir) await engine.cleanupWorkDir(outcome.workDir);
               const tracePhase = ext.phase === 'trace';
+              const postCode = post.data.toString('utf8');
               return {
                 ok: true,
-                code: post.data.toString('utf8'),
+                code: postCode,
                 binaryOutput: false,
                 outputBuffer: null,
                 codeName: 'recovered.lua',
                 detected, stages, durationMs: Date.now() - t0, lang,
-                verification: ext.verification,
+                verification: verifyCode(postCode, { lang: 'lua', filename: 'recovered.lua' }),
                 originalSize: buffer.length,
                 recoveredSize: post.data.length,
                 how: tracePhase
@@ -1390,6 +1638,7 @@ const HARVEST_ELIGIBLE = new Set([
   '77fuscator', 'xhider', 'goofyscator', 'ironveil', '25ms', 'synapsexen', 'wynfuscate',
   'luarmor', 'luaguard',
   'clyde', 'luast', 'asteria', 'catph', 'devlyx', 'dexfuscator', 'realvux', 'lps',
+  'leakd', 'aqua', 'goofyscator_v11', 'prostone', 'fulcrum',
   'unknown',
 ]);
 
@@ -1455,17 +1704,21 @@ function pickChunkArtifact(h) {
 async function chunkArtifactResult(art, h, detected, stages, t0, inBuffer, lang, { stage = (name, detail) => stages.push({ name, detail }) } = {}) {
   const durationMs = Date.now() - t0;
   if (art.kind === 'bytecode') {
-    // v2.14.0: try the jte bytecode decompiler first (research/jte-lua-decompiler).
-    // When the binary is built, captured bytecode chunks come back as REAL
-    // readable source instead of opaque binary artifacts; without the binary
-    // the raw-bytecode delivery below is unchanged.
+    // v2.29.0: Luau bytecode goes to Unluau.CLI first when present (the
+    // dedicated Luau bytecode decompiler), then jte; standard \x1bLua chunks
+    // stay with jte. Captured bytecode chunks come back as readable source
+    // when a decompiler is available; otherwise the raw-bytecode artifact
+    // below is delivered with an honest note naming what was missing.
     const buf = Buffer.from(art.text, 'latin1');
-    if (isLuauBytecode(buf) || isLuaBytecode(buf)) {
-      const jte = await jteDecompile(buf, { deobfuscate: true, flatten: true }).catch(() => null);
-      if (jte && jte.ok && jte.code && jte.code.length > 24) {
-        const post = postprocessFile('recovered.lua', Buffer.from(jte.code, 'utf8'));
+    const decompilers = [];
+    if (isUnluauInput(buf)) decompilers.push({ kind: 'unluau', label: 'Unluau.CLI', run: () => unluauDecompile(buf, { timeoutMs: 60_000 }) });
+    if (isLuauBytecode(buf) || isLuaBytecode(buf)) decompilers.push({ kind: 'jte', label: 'jte', run: () => jteDecompile(buf, { deobfuscate: true, flatten: true }) });
+    for (const dec of decompilers) {
+      const r = await dec.run().catch(() => null);
+      if (r && r.ok && r.code && r.code.length > 24) {
+        const post = postprocessFile('recovered.lua', Buffer.from(r.code, 'utf8'));
         const v = verifyCode(post.data.toString('utf8'), { lang: 'lua', filename: 'recovered.lua' });
-        stage('jte-decompile', `${buf.length}-byte ${art.format} bytecode → ${post.data.length}-byte source (${jte.how})${v.status === 'verified' ? ', syntax verified' : ''}`);
+        stage(`${dec.kind}-decompile`, `${buf.length}-byte ${art.format} bytecode → ${post.data.length}-byte source (${r.how})${v.status === 'verified' ? ', syntax verified' : ''}`);
         return {
           ok: true,
           code: post.data.toString('utf8'),
@@ -1476,13 +1729,18 @@ async function chunkArtifactResult(art, h, detected, stages, t0, inBuffer, lang,
           verification: v,
           originalSize: inBuffer.length,
           recoveredSize: post.data.length,
-          how: `jailed VM run — ${buf.length}-byte ${art.format} bytecode captured at load(), decompiled to source (jte)`,
-          partialNote: `Full source recovered: the obfuscator handed **bytecode** to load() inside the jailed VM — the ${buf.length}-byte ${art.format} chunk was captured and decompiled to readable Lua (${jte.how}). ${h.strings.length} pool strings were also decrypted.`,
+          how: `jailed VM run — ${buf.length}-byte ${art.format} bytecode captured at load(), decompiled to source (${dec.kind})`,
+          partialNote: `Full source recovered: the obfuscator handed **bytecode** to load() inside the jailed VM — the ${buf.length}-byte ${art.format} chunk was captured and decompiled to readable Lua (${r.how}). ${h.strings.length} pool strings were also decrypted.`,
           engine: null,
         };
       }
-      stage('jte-decompile:miss', (jte && jte.note) || 'unavailable — delivering raw bytecode');
+      stage(`${dec.kind}-decompile:miss`, (r && r.note) || 'unavailable — delivering raw bytecode');
     }
+    const decHints = [];
+    if (buf.subarray(0, 4).toString('latin1') === 'RSB1' || (isLuauBytecode(buf) && !isLuaBytecode(buf))) {
+      decHints.push('drop Unluau.CLI(.exe) into deobfuscators/unluau/dist/ (or set UNLUAU_BIN) for Unluau decompilation');
+    }
+    if (!jteBinaryPresent()) decHints.push('build the jte decompiler via scripts/build-jte.sh');
     return {
       ok: true,
       code: '',
@@ -1494,7 +1752,7 @@ async function chunkArtifactResult(art, h, detected, stages, t0, inBuffer, lang,
       originalSize: inBuffer.length,
       recoveredSize: buf.length,
       how: `jailed VM run — decrypted ${art.format} bytecode captured at load()`,
-      partialNote: `Full bytecode recovered: the obfuscator decrypted its compiled chunk and handed it to load() inside the jailed VM. The ${buf.length}-byte ${art.format} bytecode is attached${jteBinaryPresent() ? '' : ' (build the jte decompiler via scripts/build-jte.sh to get readable source automatically)'}. ${h.strings.length} pool strings were also decrypted.`,
+      partialNote: `Full bytecode recovered: the obfuscator decrypted its compiled chunk and handed it to load() inside the jailed VM. The ${buf.length}-byte ${art.format} bytecode is attached${decHints.length ? ` (${decHints.join('; ')})` : ''}. ${h.strings.length} pool strings were also decrypted.`,
       engine: null,
     };
   }
@@ -1554,14 +1812,15 @@ async function tryHarvest(inputPath, detected, lang, stage, stages, t0, inBuffer
       if (ext?.code) {
         stage('luraph15:ext-hit', `${ext.code.length} bytes — ${ext.how}`);
         const post = postprocessFile('recovered.lua', Buffer.from(ext.code, 'utf8'));
+        const postCode = post.data.toString('utf8');
         return {
           ok: true,
-          code: post.data.toString('utf8'),
+          code: postCode,
           binaryOutput: false,
           outputBuffer: null,
           codeName: 'recovered.lua',
           detected, stages, durationMs: Date.now() - t0, lang,
-          verification: ext.verification,
+          verification: verifyCode(postCode, { lang: 'lua', filename: 'recovered.lua' }),
           originalSize: inBuffer.length,
           recoveredSize: post.data.length,
           how: ext.phase === 'trace'
@@ -1673,12 +1932,15 @@ async function runLift(inputPath, detected, stage, deadline = Infinity) {
     const h = await liftVM(inputPath, { timeoutMs });
     const nStrings = (h.strings || []).length;
     // Raw string-sink captures include jail/runtime noise that reconstructPool
-    // drops. A "hit" whose delivered pool is empty (e.g. only self-noise) must
-    // not be promoted — it would hand back an empty STRINGS table as recovery.
+    // drops. A "hit" whose delivered pool is empty or near-empty (e.g. only
+    // self-noise plus a stray token like `_ca9` — LuArmor) must not be promoted;
+    // it would hand back a one-line STRINGS table as recovery and shadow the
+    // static peel. Require a real pool (≥3 usable strings), a load()-chunk, or
+    // a VM state snapshot.
     const keptStrings = reconstructPool(h.strings || []).kept.length;
     const nChunks = (h.chunks || []).length;
     const hasSnap = Boolean(h.lift && h.lift.snap);
-    if (!h.ok || ((nStrings < 3 || keptStrings === 0) && nChunks === 0 && !hasSnap)) {
+    if (!h.ok || ((nStrings < 3 || keptStrings < 3) && nChunks === 0 && !hasSnap)) {
       if (hasLua53() && (!Number.isFinite(deadline) || deadline - Date.now() > 2_500)) {
         const l53Budget = Number.isFinite(deadline)
           ? Math.max(500, Math.min(timeoutMs, 30_000, deadline - Date.now() - 4_000))
@@ -1913,6 +2175,64 @@ function sweepHitIsReal(outcome, inLen) {
   } catch { return true; }
 }
 
+/**
+ * v2.29.0 — parallel family sweep with first-real-hit cancellation.
+ * The old loop ran every engine family sequentially (14 spawns worst case).
+ * Now up to `CONFIG.maxConcurrent` (capped at 3) run at once and the moment a
+ * family produces a real peel the remaining slots stop / their workdirs are
+ * reaped. The legacy 0.1.0 CLI ignores `--family` (each call is the identical
+ * generic rewrite), so the sweep is skipped entirely on that build.
+ */
+async function sweepLuaFamilies({ inputPath, inLen = 0, deadline = Infinity, stage, skipFamily = null, maxMs = 30_000 }) {
+  if (typeof engine.isLegacy === 'function' && engine.isLegacy()) return { ok: false, skipped: true };
+  const families = engine.ENGINE_LUA_FAMILIES.filter((f) => f !== skipFamily);
+  if (!families.length) return { ok: false };
+  const hardStop = Math.min(Date.now() + maxMs, Number.isFinite(deadline) ? deadline - 8_000 : Infinity);
+  if (hardStop - Date.now() < 1_000) {
+    stage('sweep:budget', 'outer time budget reached');
+    return { ok: false };
+  }
+  stage('sweep', `targeted engine lua families (${families.length} families, parallel — first real peel wins)`);
+  const concurrency = Math.max(1, Math.min(3, CONFIG.maxConcurrent));
+  let next = 0;
+  let stopped = false;
+  let winner = null;
+  const worker = async () => {
+    while (!stopped) {
+      const i = next++;
+      if (i >= families.length) return;
+      const f = families[i];
+      const left = Math.min(hardStop - Date.now(), (Number.isFinite(deadline) ? deadline - Date.now() - 8_000 : Infinity));
+      if (left < 1_000) {
+        if (!stopped) { stopped = true; stage('sweep:budget', 'sweep budget reached'); }
+        return;
+      }
+      const want = Math.min(30_000, left);
+      let c;
+      try {
+        c = await engine.luaPeel(inputPath, f, { timeoutMs: want });
+      } catch (e) {
+        stage('sweep:miss', `${f} — ${String(e?.message || e).slice(0, 100)}`);
+        continue;
+      }
+      if (stopped) {
+        if (c.workDir) await engine.cleanupWorkDir(c.workDir);
+        return;
+      }
+      if (c.ok && sweepHitIsReal(c, inLen)) {
+        stopped = true;
+        stage('sweep:hit', f);
+        winner = { ...c, how: `lua sweep (${f})` };
+        return;
+      }
+      if (c.ok) stage('sweep:echo', `${f} — output ≈ input, not a real peel`);
+      if (c.workDir) await engine.cleanupWorkDir(c.workDir);
+    }
+  };
+  await Promise.all(Array.from({ length: concurrency }, () => worker()));
+  return winner || { ok: false };
+}
+
 async function runLuaEngineRoute(inputPath, detected, stage, inLen = 0, deadline = Infinity) {
   const remaining = () => deadline - Date.now();
   const laneBudget = (wantMs, reserveMs = 10_000) => Number.isFinite(deadline)
@@ -1961,27 +2281,25 @@ async function runLuaEngineRoute(inputPath, detected, stage, inLen = 0, deadline
       stage('lua-peel:miss', 'time budget reached — lane skipped');
     }
   }
-  const autoBudget = laneBudget(CONFIG.engineTimeoutMs, 12_000);
-  if (autoBudget >= 1_000) {
-    stage('auto', 'engine auto pipeline (depth 6)');
-    const b = await engine.autoRun(inputPath, { maxDepth: 6, timeoutMs: autoBudget });
-    if (b.ok && sweepHitIsReal(b, inLen)) return { ...b, how: 'engine auto' };
-    if (b.ok) stage('auto:echo', `output ≈ input — not a real peel`);
-    if (b.workDir) await engine.cleanupWorkDir(b.workDir);
-  } else {
-    stage('auto:miss', 'time budget reached — lane skipped');
+  const legacy = typeof engine.isLegacy === 'function' && engine.isLegacy();
+  // Legacy 0.1.0 ignores --family: with a targeted peel already run, autoRun
+  // would execute the exact same generic rewrite again. Run auto only when no
+  // family lane ran (bannerless Lua) and never sweep on the legacy build.
+  if (!legacy || !fam) {
+    const autoBudget = laneBudget(CONFIG.engineTimeoutMs, 12_000);
+    if (autoBudget >= 1_000) {
+      stage('auto', 'engine auto pipeline (depth 6)');
+      const b = await engine.autoRun(inputPath, { maxDepth: 6, timeoutMs: autoBudget });
+      if (b.ok && sweepHitIsReal(b, inLen)) return { ...b, how: 'engine auto' };
+      if (b.ok) stage('auto:echo', `output ≈ input — not a real peel`);
+      if (b.workDir) await engine.cleanupWorkDir(b.workDir);
+    } else {
+      stage('auto:miss', 'time budget reached — lane skipped');
+    }
   }
-  const sweepDeadline = Date.now() + 30_000;
-  if (remaining() > 8_000) stage('sweep', 'targeted engine lua families');
-  for (const f of engine.ENGINE_LUA_FAMILIES) {
-    if (f === fam) continue;
-    if (Date.now() > sweepDeadline) { stage('sweep:budget', '30s sweep budget reached'); break; }
-    const sb = Math.min(laneBudget(30_000, 8_000), sweepDeadline - Date.now());
-    if (sb < 1_000) { stage('sweep:budget', 'outer time budget reached'); break; }
-    const c = await engine.luaPeel(inputPath, f, { timeoutMs: sb });
-    if (c.ok && sweepHitIsReal(c, inLen)) { stage('sweep:hit', f); return { ...c, how: `lua sweep (${f})` }; }
-    if (c.ok) stage('sweep:echo', `${f} — output ≈ input, not a real peel`);
-    if (c.workDir) await engine.cleanupWorkDir(c.workDir);
+  if (!legacy && remaining() > 8_000) {
+    const sw = await sweepLuaFamilies({ inputPath, inLen, deadline, stage, skipFamily: fam });
+    if (sw.ok) return sw;
   }
   return { ok: false, note: familyWallNote(detected) };
 }
@@ -2146,16 +2464,9 @@ async function runAutoRoute(inputPath, _detected, stage, inLen = 0, deadline = I
   } else {
     stage('auto:miss', 'time budget reached — lane skipped');
   }
-  const sweepDeadline = Date.now() + 30_000;
-  if (routeBudget(deadline, 30_000, 8_000) > 1_000) stage('sweep', 'targeted engine lua families');
-  for (const f of engine.ENGINE_LUA_FAMILIES) {
-    if (Date.now() > sweepDeadline) { stage('sweep:budget', '30s sweep budget reached'); break; }
-    const sb = Math.min(routeBudget(deadline, 30_000, 8_000), sweepDeadline - Date.now());
-    if (sb < 1_000) { stage('sweep:budget', 'outer time budget reached'); break; }
-    const c = await engine.luaPeel(inputPath, f, { timeoutMs: sb });
-    if (c.ok && sweepHitIsReal(c, inLen)) { stage('sweep:hit', f); return { ...c, how: `lua sweep (${f})` }; }
-    if (c.ok) stage('sweep:echo', `${f} — output ≈ input, not a real peel`);
-    if (c.workDir) await engine.cleanupWorkDir(c.workDir);
+  if (routeBudget(deadline, 30_000, 8_000) > 1_000) {
+    const sw = await sweepLuaFamilies({ inputPath, inLen, deadline, stage });
+    if (sw.ok) return sw;
   }
   return { ok: false, note: 'The engine auto pipeline (packer chains included) recovered nothing from this sample.' };
 }
@@ -2178,6 +2489,10 @@ const FAMILY_WALL_NOTES = {
   dexfuscator: 'Dexfuscator v5.x uses call-wrapping and encoded constants. The static peel + jailed dumper run recover the readable constants and any load() chunks.',
   realvux: 'RealVux builds resolve stdlib names through byte-arithmetic at runtime. The jailed dumper replays that resolution and captures the decrypted chunks and pool.',
   lps: 'LPS builds use a Prometheus-lineage VM wrapper with LuaJIT-style numeric literals. The pipeline sweeps the Prometheus engine family, then the jailed dumper + static peel recover the readable layer.',
+  leakd: 'LeakD V.1.x wraps its payload in a Prometheus-lineage VMified wrapper with an encoded string pool. No LeakD-specific devirtualizer is vendored; the jailed VM harvest captures decrypted load() chunks or the string pool, and the static peel recovers every readable constant — recovered output is honestly labelled partial.',
+  aqua: 'Aqua has no verified public byte signature or dedicated devirtualizer confirmed yet, so the .aqua command runs the generic Lua pipeline: engine peel, jailed VM harvest (decrypted load() chunks + string pool) and static peel. Any output is honestly labelled partial.',
+  goofyscator_v11: 'GoofyScator V11+ uses a newer VM layout than the vendored 6-Pack devirtualizer, which only accepts V10. This build was routed to the best-effort lane (jailed VM harvest + static peel); recovered output is honestly labelled partial rather than a full devirtualization.',
+  unluau: 'Unluau is a Luau bytecode decompiler, not an obfuscator. The input is compiled Luau bytecode (RSB1 container or raw chunk); drop Unluau.CLI(.exe) into deobfuscators/unluau/dist/ (or set UNLUAU_BIN) to decompile it to source. Without the binary the raw bytecode is attached honestly.',
 };
 
 function familyWallNote(detected) {

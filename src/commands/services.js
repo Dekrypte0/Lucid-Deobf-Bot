@@ -33,7 +33,13 @@ function makeServiceCommand(spec) {
     async run(ctx) {
       return runDeobfJob(ctx, {
         commandName: spec.cmd,
-        forced: { id: spec.serviceId, accept: spec.accept, tag: spec.cmd, label: spec.name },
+        forced: {
+          id: spec.serviceId,
+          accept: spec.accept,
+          tag: spec.cmd,
+          label: spec.name,
+          ...(spec.version ? { version: spec.version } : {}),
+        },
       });
     },
   };

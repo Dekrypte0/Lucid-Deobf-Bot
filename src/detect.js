@@ -16,6 +16,7 @@
  * Luraph v1–v15.1, MoonSec V2/V3, IronBrew 1/2/3, PSU, Boronide, Hercules,
  * Prometheus, SynapseXen, wYnFuscate) plus engine signature tables.
  */
+import { isUnluauInput } from './unluau.js';
 
 export const TIER = {
   FULL: 'full',       // full devirtualization / unpacking
@@ -205,7 +206,8 @@ export const SERVICES = [
     versions: 'the math/table prelude build',
     indicators: [
       { re: /local \w+,\w+,\w+,\w+,\w+=math,table,tonumber,setmetatable,string/, weight: 60, label: 'SomeCool prelude fingerprint' },
-      { re: /\w+\.floor,\w+\.max,\w+\.unpack,\w+\.concat,\w+\.char,\w+\.sub/, weight: 45, label: 'SomeCool binding chain' },
+      // v2.29.0: bounded identifier quantifiers — the old unbounded `\w+\.floor,` chain backtracked ~1.3s on large non-matching inputs (e.g. customprometheus).
+      { re: /\b[A-Za-z_]\w{0,23}\.floor,\s*[A-Za-z_]\w{0,23}\.max,\s*[A-Za-z_]\w{0,23}\.unpack,\s*[A-Za-z_]\w{0,23}\.concat,\s*[A-Za-z_]\w{0,23}\.char,\s*[A-Za-z_]\w{0,23}\.sub/, weight: 45, label: 'SomeCool binding chain' },
     ],
   },
 
@@ -263,8 +265,9 @@ export const SERVICES = [
   },
   {
     id: 'goofyscator', name: 'GoofyScator', lang: 'lua', tier: TIER.PARTIAL, engineFamily: null,
-    versions: 'current public build (polymorphic VM — jailed harvest w/ executor mocks, v2.24.0)',
+    versions: 'V10 (vendored devirtualizer, opt-in EXTERNAL_DYNAMIC + Lua runtime) / V11+ routed to GoofyScator V11 lane',
     indicators: [
+      { re: /\bGoofyScator\s*(?:Obfuscator\s*)?v?(\d+(?:\.\d+)?)/i, weight: 60, version: 1, label: 'GoofyScator version header' },
       { re: /\bGoofyScator\b|\bgoofyscator\b|\bgoofyscat(?:e|ion)\b/i, weight: 55, label: 'GoofyScator markers' },
     ],
   },
@@ -327,6 +330,34 @@ export const SERVICES = [
     versions: 'Prostone builds (dedicated .prostone command — vendored AST+VM pipeline, v2.24.0 port)',
     indicators: [],
   },
+  {
+    // v2.29.0: Aqua — no verified public signature or dedicated devirtualizer
+    // surfaced in research, so it is forced-routing-only (zero indicators,
+    // never wins auto-detection, no fabricated availability). The .aqua
+    // command runs the generic Lua pipeline: engine peel, jailed VM harvest,
+    // static peel — all honestly labelled partial.
+    id: 'aqua', name: 'Aqua', lang: 'lua', tier: TIER.PARTIAL, engineFamily: null,
+    versions: 'Aqua builds (dedicated .aqua command — unverified signature; best-effort harvest + static peel)',
+    indicators: [],
+  },
+  {
+    // v2.29.0: GoofyScator V11+ — the vendored 6-Pack engine only accepts
+    // V10 layouts, so V11 is its own family routed to the best-effort lane
+    // (jailed VM harvest + static peel). Auto-detection reclassifies a
+    // GoofyScator build whose captured version is >= 11 into this id.
+    id: 'goofyscator_v11', name: 'GoofyScator V11', lang: 'lua', tier: TIER.PARTIAL, engineFamily: null,
+    versions: 'V11+ (no V11 devirtualizer yet — best-effort jailed VM harvest + static peel)',
+    indicators: [],
+  },
+  {
+    // v2.29.0: Unluau — decompiler for Luau bytecode (RSB1 containers / raw
+    // Luau chunks). There is no text signature; detectService flags actual
+    // bytecode buffers via isUnluauInput(). Dropping Unluau.CLI into
+    // deobfuscators/unluau/dist/ activates the decompile lane.
+    id: 'unluau', name: 'Unluau (Luau bytecode)', lang: 'lua', tier: TIER.PARTIAL, engineFamily: null,
+    versions: 'Luau bytecode (RSB1 / raw chunks) — Unluau.CLI decompiler adapter',
+    indicators: [],
+  },
 
   // ---- emerging families — signatures extracted from REAL corpus samples ----
   {
@@ -378,6 +409,20 @@ export const SERVICES = [
       // the long-bracket payload prefix "LPS/r@..." (v2). This outranks the
       // generic Prometheus VMify wrapper shape LPS builds inherit.
       { re: /LPS[_/][^\s"'\[\]]{8,}/, weight: 65, label: 'LPS payload marker' },
+    ],
+  },
+  {
+    // v2.29.0: LeakD V.1.x — calibrated against a real LeakD V.1.0.7 sample
+    // whose header is `-- This File Was Obfuscated By LeakD V.1.0.7 | discord.gg/qteAQmfJmP`.
+    // LeakD wraps its payload in a Prometheus-lineage VMified wrapper, so the
+    // branded header + discord invite must outrank the generic Prometheus
+    // wrapper-shape score (40) for truthful attribution.
+    id: 'leakd', name: 'LeakD', lang: 'lua', tier: TIER.PARTIAL, engineFamily: null,
+    versions: 'V.1.x (branded header; .leakd command — jailed VM harvest + static peel)',
+    indicators: [
+      { re: /Obfuscated By LeakD\s*V?\.?\s*([\d.]+)/i, weight: 65, version: 1, label: 'LeakD version header' },
+      { re: /discord\.gg\/qteAQmfJmP/i, weight: 45, label: 'LeakD discord invite' },
+      { re: /\bLeakD\b/i, weight: 15, label: 'LeakD mention' },
     ],
   },
 
@@ -554,6 +599,16 @@ export function detectService(buf) {
     if (service.lang === 'binary' && !binaryMagic && service.id === 'upx') score = Math.round(score * 0.6);
 
     results.push({ service, score, evidence, version });
+  }
+
+  // v2.29.0: Luau bytecode inputs (Unluau decompiler target) have no text
+  // signature — flag them structurally when the buffer really is bytecode.
+  if (isUnluauInput(buf)) {
+    const u = results.find((r) => r.service.id === 'unluau');
+    if (u) {
+      u.score = 85;
+      u.evidence.push('Luau bytecode signature (RSB1 / raw chunk)');
+    }
   }
 
   results.sort((a, b) => b.score - a.score);

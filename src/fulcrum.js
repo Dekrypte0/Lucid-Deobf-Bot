@@ -33,6 +33,7 @@ export async function deobfuscateFulcrum(source, { filename = 'input.lua', timeo
       timeoutMs,
       label: 'fulcrum',
       maxBuffer: 8 * 1024 * 1024,
+      extraEnv: { PYTHONDONTWRITEBYTECODE: '1' },
     });
     const recPath = path.join(outDir, 'recovered.lua');
     if (!fs.existsSync(recPath)) return null;

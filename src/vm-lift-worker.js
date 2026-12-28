@@ -107,6 +107,17 @@ do
   local __DBG = {}
   local __DBGN = 0
   local __TICKS = 0
+  -- v2.29.0 scan throttle: the unprobed scanner walks the whole call stack
+  -- with debug.getlocal on EVERY hook tick. For samples whose dispatcher shape
+  -- this lifter cannot match (row-VM-only matcher vs IronBrew/Luraph flat VMs)
+  -- that burned 5-18s per pass doing hundreds of thousands of fruitless stack
+  -- walks. Keep the eager cadence for the first 15k ticks (tiny fixtures match
+  -- almost instantly), then back the scan stride off 4x → 16x → 64x and widen
+  -- the hook interval itself on long runs. Probes are delivered by metatable
+  -- reads, so the post-install hook is widened 10x as well.
+  local __STEP = 150
+  local __UNPROBED_TICKS = 0
+  local __hook
   local ev               -- forward (used by the _G wrapper below)
   local dbg
 
@@ -646,17 +657,41 @@ do
   end
 
   -- The lift hook doubles as the run-2 budget (installing it replaced the
-  -- C-API budget hook). Interval 150 (tuned): the probe scanner fires every 150 instructions — a coarse interval can phase-shift past
-  -- the whole dispatch loop (prelude-length-dependent) and probes install
-  -- after the loop already exited. 50 guarantees ≥1 sighting inside any
-  -- realistic dispatch loop, independent of prelude size.
-  debug.sethook(function()
+  -- C-API budget hook). Interval 150 (tuned): the probe scanner fires every
+  -- 150 instructions — a coarse interval can phase-shift past the whole
+  -- dispatch loop (prelude-length-dependent) and probes install after the
+  -- loop already exited. 150 guarantees ≥1 sighting inside any realistic
+  -- dispatch loop, independent of prelude size.
+  -- v2.29.0: scan throttle + post-probe hook widening (see __STEP above).
+  __hook = function()
     __TICKS = __TICKS + 1
-    __BUD = __BUD - 150
+    __BUD = __BUD - __STEP
     if __BUD <= 0 then error('bx: instruction budget exceeded', 0) end
     if not __PROBED then
-      scanAndProbe()
-      if __PROBED then __ENDED = 'probe-installed' end
+      __UNPROBED_TICKS = __UNPROBED_TICKS + 1
+      local t = __UNPROBED_TICKS
+      local skip = 1
+      if t > 3000 then skip = 64
+      elseif t > 600 then skip = 16
+      elseif t > 120 then skip = 4 end
+      if skip == 1 or (t % skip) == 0 then
+        scanAndProbe()
+      end
+      if __PROBED then
+        __ENDED = 'probe-installed'
+        if __STEP ~= 1500 then
+          __STEP = 1500
+          debug.sethook(__hook, '', __STEP)
+        end
+      else
+        local wantStep = 150
+        if t > 60000 then wantStep = 3000
+        elseif t > 10000 then wantStep = 600 end
+        if wantStep ~= __STEP then
+          __STEP = wantStep
+          debug.sethook(__hook, '', __STEP)
+        end
+      end
     else
       local dt = __TICKS - __PROBE_TICK
       if dt >= 0 and dt <= 6 then
@@ -664,7 +699,8 @@ do
         dbg('probetick +' .. dt .. ' cur=' .. __CUR .. ' ev=' .. (cur and #cur.ev or -1))
       end
     end
-  end, '', 150)
+  end
+  debug.sethook(__hook, '', __STEP)
 
   -- ---- dump (called by the runner after pcall, and on budget unwind) -----------
   -- v2.11.0 probe-rerun gate: exposes whether the probe program installed but
@@ -692,6 +728,12 @@ do
   rawset(_G, '__bx_lift_reset_for_rerun', function()
     __PROBED = false
     __SCANNING = false
+    -- Restore the eager scanner cadence for the fresh execution.
+    __UNPROBED_TICKS = 0
+    if __STEP ~= 150 then
+      __STEP = 150
+      debug.sethook(__hook, '', __STEP)
+    end
   end)
 
   function __bx_lift_dump(endedNote)
@@ -758,17 +800,64 @@ let budgetSpin = false;
 // spawn deadline from inside the JS thread and dumps partial capture.
 const WALL_MS = Number(process.env.BX_WALL_MS || process.argv[3]) || 100_000;
 const DEADLINE = Date.now() + WALL_MS;
-function freshState(budget) {
+const DBG_ON = process.env.BX_DEBUG === '1';
+const dbgLog = (m) => { if (DBG_ON) { try { process.stderr.write(`[bxdbg +${Date.now() - t0}ms] ${m}\n`); } catch { /* ignore */ } } };
+const SINK_KEY = to_luastring('_BX_SINK');
+const CHUNK_KEY = to_luastring('_BX_CHUNKS');
+/** v2.29.0 stall detector: if run 1's sink stops growing for this many hook
+ *  fires (8 × 2.5M ≈ 20M instructions, ~3s), the sample is spinning in a
+ *  decrypt/dispatch loop that will not yield more — dump what it captured and
+ *  stop instead of burning the whole run-1 budget (~20s on IronBrew escrow
+ *  spinners). A saturated 24k string sink legitimately stops growing at the
+ *  cap, so it gets a longer grace window (16 fires) keyed on chunk production;
+ *  samples that keep emitting chunks never accumulate stall fires. */
+const STALL_FIRES = 8;
+const STALL_FIRES_SAT = 16;
+/** Cheap C-API probe of how much the sample has captured so far. */
+function captureState(L) {
+  try {
+    lua.lua_getglobal(L, SINK_KEY);
+    const sink = lua.lua_istable(L, -1) ? lua.lua_rawlen(L, -1) : 0;
+    lua.lua_pop(L, 1);
+    lua.lua_getglobal(L, CHUNK_KEY);
+    const chunks = lua.lua_istable(L, -1) ? lua.lua_rawlen(L, -1) : 0;
+    lua.lua_pop(L, 1);
+    return { sink, chunks, n: sink + chunks };
+  } catch { return { sink: 0, chunks: 0, n: -1 }; }
+}
+
+function freshState(budget, label = 'state') {
   const L = lauxlib.luaL_newstate();
   lualib.luaL_openlibs(L);
   try {
+    let fired = 0;
+    let lastCap = -1;
+    let stalledFires = 0;
     lua.lua_sethook(L, () => {
       if (Date.now() > DEADLINE) {
         try { dumpAndExit('wall-clock deadline — partial capture'); } catch { /* hard exit below */ }
         process.exit(0);
       }
       budget.left -= HOOK_INTERVAL;
+      fired += 1;
+      const cap = (DBG_ON || (label === 'run1' && !budgetSpin)) ? captureState(L) : null;
+      if (DBG_ON) dbgLog(`${label}: fire ${fired} (left=${budget.left}) capture=${cap ? cap.n : '?'}`);
+      if (label === 'run1' && cap) {
+        if (cap.n > lastCap) {
+          lastCap = cap.n;
+          stalledFires = 0;
+        } else {
+          stalledFires += 1;
+          const limit = cap.sink >= jail.MAX_SINK ? STALL_FIRES_SAT : STALL_FIRES;
+          if (stalledFires >= limit) {
+            dbgLog(`run1: stalled at capture=${cap.n} after ${fired} fires — dumping partial`);
+            try { dumpAndExit('stalled with no new capture (lift passes skipped)'); } catch { /* hard exit below */ }
+            process.exit(0);
+          }
+        }
+      }
       if (budget.left <= 0) {
+        dbgLog(`${label}: budget exhausted after ${fired} fires (spin=${budgetSpin})`);
         if (budgetSpin) {
           try { dumpAndExit('instruction budget — partial capture (spin-break)'); } catch { /* hard exit below */ }
           process.exit(0);
@@ -900,8 +989,23 @@ function applyV14Recovery() {
 function dumpAndExit(note) {
   if (dumped) return;
   dumped = true;
+  // v2.29.0: exit paths that fire from INSIDE the hook (stall, spin-break,
+  // wall-clock) run before run 1 returns, so out.strings/out.chunks were still
+  // empty even when the state's sink already held decrypted strings. Harvest
+  // the live state here so partial captures are never thrown away.
+  try {
+    if (lastState && lastState.L && out.strings.length === 0 && out.chunks.length === 0) {
+      const d = dumpState(lastState, { withLift: false });
+      if (d.strings.length) out.strings = d.strings;
+      if (d.chunks.length) out.chunks = d.chunks;
+      if (d.log.length) out.log = d.log.slice(0, 120);
+      if (d.ran) out.ran = true;
+      if (d.runError && !out.runError) out.runError = d.runError;
+    }
+  } catch { /* state may be mid-unwind — keep whatever we already have */ }
   applyV14Recovery();
   try { out.envlog = readEnvlog(lastState ? lastState.L : null); } catch { /* keep empty */ }
+  if (!out.timing) out.timing = { totalMs: Date.now() - t0 };
   if (note) { out.partial = true; out.note = note; }
   writeOut(out);
   process.exit(0);
@@ -974,14 +1078,16 @@ async function main() {
   let l1 = { loaded: false, err: null };
   let d1 = { ran: false, runError: null, strings: [], chunks: [], log: [] };
   for (const src of run1Sources) {
-    const s1x = freshState({ left: Math.floor(BUDGET_TOTAL * 0.55) });
+    const s1x = freshState({ left: Math.floor(BUDGET_TOTAL * 0.55) }, 'run1');
     lastState = s1x;
     runLua(s1x, jail.PRELUDE, 'prelude');
     const l = loadSample(s1x, src);
     if (l.loaded) {
       l1 = l;
+      dbgLog(`run1 loaded (source ${src.length}B), executing`);
       try { runLua(s1x, RUNNER, 'runner'); } catch { /* budget longjmp — sink survives */ }
       d1 = dumpState(s1x, { withLift: false });
+      dbgLog(`run1 done: ran=${d1.ran} err=${String(d1.runError || '').slice(0, 60)} strings=${d1.strings.length} chunks=${d1.chunks.length}`);
       break;
     }
     l1.err = l.err;
@@ -1014,6 +1120,18 @@ async function main() {
 
   const chunkHit = d1.chunks.length > 0;
   const timeLeft = Date.now() - t0 < TIME_WALL_MS;
+  // v2.29.0: when run 1 already burned its full instruction budget without
+  // completing and without a load()-chunk, the instrumented lift passes cannot
+  // succeed (they get a smaller budget and heavier instrumentation) — they
+  // only replay the same spin. Skip them and deliver run 1's result now.
+  const run1BudgetSpent = !d1.ran
+    && /instruction budget exceeded/i.test(String(d1.runError || ''))
+    && d1.chunks.length === 0 && !v14Pool.length;
+  if (run1BudgetSpent) {
+    dbgLog('run1 budget spent without a chunk — skipping lift passes');
+    dumpAndExit('instruction budget — partial capture (lift passes skipped)');
+    return;
+  }
 
   // ---- AntiTamper V2: adaptive escalation (v2.15.0) ---------------------------
   // Executor-gated builds REFUSE the production shape (identity whitelists,
@@ -1062,7 +1180,8 @@ async function main() {
   // are retried with the known-exit op placed LAST.
   if (!chunkHit2 && timeLeft) {
     const attempt = (source, tag, probeOps) => {
-      const s2 = freshState({ left: Math.floor(BUDGET_TOTAL * 0.35) });
+      const tPass = Date.now();
+      const s2 = freshState({ left: Math.floor(BUDGET_TOTAL * 0.35) }, 'lift:' + tag);
       lastState = s2;
       runLua(s2, jail.PRELUDE, 'prelude');
       if (escLayer) runLua(s2, escLayer, 'executor-layer');
@@ -1078,9 +1197,10 @@ async function main() {
         lua.lua_pop(s2.L, 1);
       }
       const l2 = loadSample(s2, source);
-      if (!l2.loaded) return null;
+      if (!l2.loaded) return { passMs: Date.now() - tPass, loadFailed: true };
       try { runLua(s2, RUNNER, 'runner'); } catch { /* budget longjmp — lift data survives */ }
       const d = dumpState(s2, { withLift: true });
+      d.passMs = Date.now() - tPass;
       if (d.lift) d.lift.attempt = tag;
       return d;
     };
@@ -1119,7 +1239,7 @@ async function main() {
       }
       let d2 = null;
       try { d2 = attempt(spec.src, spec.tag, spec.ops); } catch (e) { d2 = null; out.log.push('BXDBG pass ' + spec.tag + ' threw: ' + String(e && e.message || e).slice(0, 120)); }
-      out.log.push('BXDBG pass ' + spec.tag + ' lift=' + (d2 && d2.lift && d2.lift.snap ? 'yes' : 'no') + ' ended=' + (d2 && d2.lift ? d2.lift.ended : '-') + ' probed=' + (d2 && d2.lift && d2.lift.probes ? d2.lift.probes.filter(p => p.ev.length > 0).length : 0));
+      out.log.push('BXDBG pass ' + spec.tag + ' lift=' + (d2 && d2.lift && d2.lift.snap ? 'yes' : 'no') + ' ended=' + (d2 && d2.lift ? d2.lift.ended : '-') + ' probed=' + (d2 && d2.lift && d2.lift.probes ? d2.lift.probes.filter(p => p.ev.length > 0).length : 0) + ' ms=' + ((d2 && d2.passMs) || 0) + (d2 && d2.loadFailed ? ' load-failed' : ''));
       if (!d2 || !d2.lift || !d2.lift.snap) continue;
       mergeLift(acc, d2);
       if (d2.lift.ended === 'clean-exit') {
@@ -1154,6 +1274,7 @@ async function main() {
   // out.strings/out.chunks from their own dumps; re-apply the wire pool +
   // VM source here so they ride the FINAL dump no matter which path ran.
   applyV14Recovery();
+  out.timing = { totalMs: Date.now() - t0 };
 
   dumpAndExit(null);
 }

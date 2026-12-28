@@ -411,6 +411,10 @@ function classifyOutcome(result, filename) {
   const partialKind = Boolean(result.isPartial)
     || /behaviour[- ]trace|constant harvest|payload inventory|disassembl|decrypt replay|behavioral opcode lifting|static factory|partial recovery|unlifted|stub/i.test(how)
     || /payload inventory|key material|constant pool|constant inventory|not guaranteed|behaviour[- ]trace|statements recorded|bytecode artifact|partial recovery|only a partial|factory functions extracted|not reconstructed|probe suite/i.test(note);
+  // v2.29.0: Unluau decompiles compiled Luau bytecode (not source) — the
+  // output is real Lua, but it is a decompilation that should be verified
+  // against runtime semantics, so it is surfaced as partial, never "Complete".
+  const bytecodeDecompiled = !isBinary && /unluau/i.test(how) && /bytecode/i.test(how);
   let residual = null;
   if (!isBinary && typeof result.code === 'string' && result.code.trim()) {
     if (result.residual && typeof result.residual === 'object') {
@@ -431,11 +435,13 @@ function classifyOutcome(result, filename) {
   if (staticPeel) reasons.push('static peel fallback');
   else if (verifyFailed) reasons.push('syntax check failed');
   else if (isBinary) reasons.push('binary artifact — no readable source');
+  else if (bytecodeDecompiled) reasons.push('decompiled from bytecode — verify semantics');
   else if (partialKind) reasons.push('partial extraction (constants/trace)');
   else if (stillObfuscated) reasons.push(`${residualConfidence}% obfuscated residual`);
   else if (unverified) reasons.push('output not syntax-verified');
   return {
     partial: reasons.length > 0,
+    cleanInput: Boolean(result.cleanInput),
     reasons, staticPeel, verifyFailed, isBinary, partialKind,
     stillObfuscated, residual, residualConfidence, unverified, status,
   };
@@ -446,7 +452,7 @@ export function successReply(result, paste, filename, sourceUrl, sourceNote) {
   const files = [];
   const outcome = classifyOutcome(result, filename);
   const title = !outcome.partial
-    ? '✓ Deobfuscation Complete'
+    ? (outcome.cleanInput ? '✓ No Obfuscation Detected' : '✓ Deobfuscation Complete')
     : outcome.staticPeel
       ? '◐ Fallback Extraction (Partial)'
       : outcome.verifyFailed
@@ -455,7 +461,9 @@ export function successReply(result, paste, filename, sourceUrl, sourceNote) {
           ? '◐ Partial Recovery (Binary Artifact)'
           : '◐ Partial Recovery';
   const tierValue = !outcome.partial
-    ? (TIER_LABEL[d.tier] || '◐ Partial Recovery')
+    ? (outcome.cleanInput
+        ? '✓ Clean Source — returned verbatim'
+        : (TIER_LABEL[d.tier] || '◐ Partial Recovery'))
     : `◐ Partial Recovery (${outcome.reasons[0] || 'not complete source'})`;
   const residualNote = outcome.stillObfuscated
     ? `⚠ ${outcome.residualConfidence}% obfuscated residual — not clean source`

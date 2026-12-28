@@ -64,9 +64,14 @@ export function enginePath() {
  *  engine is unavailable so keepalive's 60s refresh can pick up a late
  *  install instead of showing "preparing…" forever. */
 export async function probe() {
-  if (state.probed && state.available) return { available: state.available, version: state.version };
+  if (state.probed && state.available) return { available: state.available, version: state.version, legacy: state.legacy };
   await probeInternal();
-  return { available: state.available, version: state.version };
+  return { available: state.available, version: state.version, legacy: state.legacy };
+}
+
+/** True once the probed engine is the legacy 0.1.0 rewrite-only CLI. */
+export function isLegacy() {
+  return Boolean(state.available && state.legacy);
 }
 
 async function probeInternal() {

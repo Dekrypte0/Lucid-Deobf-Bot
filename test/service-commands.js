@@ -77,7 +77,7 @@ async function check(name, fn) {
 }
 
 // ---- 1. registry --------------------------------------------------------------
-await check('registry: all 16 catalog commands exist (prefix + slash) with exact names', () => {
+await check('registry: all 38 catalog commands exist (prefix + slash) with exact names', () => {
   for (const spec of SERVICE_COMMANDS) {
     const cmd = commandByName(spec.cmd);
     assert.ok(cmd, `command .${spec.cmd} missing from registry`);
@@ -92,8 +92,18 @@ await check('registry: all 16 catalog commands exist (prefix + slash) with exact
     assert.match(json.name, /^[-_\p{L}\p{N}]{1,32}$/u, `.${spec.cmd} is not a valid slash command name`);
     if (spec.serviceId) assert.equal(cmd.serviceCmd, true, `.${spec.cmd} must flag serviceCmd`);
   }
-  assert.equal(SERVICE_COMMANDS.length, 22, "catalog must list exactly 22 service commands (added .wyn + .luarmor + .guard)");
+  assert.equal(SERVICE_COMMANDS.length, 38, 'catalog must list exactly 38 service commands (22 + 16 v2.29.0 full-name aliases/families)');
   assert.equal(commandByName('l'), loggerCmd, '.l must be the environment logger');
+  // v2.29.0: every requested family/version name exists as a real command.
+  for (const name of [
+    'luraph_v15_2', 'luraph_v15_1', 'luraph_v14_3', 'luraph_v14', 'hercules', 'clyde',
+    'ironveil', 'luaobfuscator', 'prometheus', 'aqua', 'goofyscator_v11', 'goofyscator_v10',
+    'leakd', 'luast', 'fulcrum', 'moonsec_v3', '77fuscator', 'unluau',
+  ]) {
+    const c = commandByName(name);
+    assert.ok(c, `requested command .${name} is missing from the registry`);
+    assert.equal(toSlashJson(c).name, name, `.${name} slash name mismatch`);
+  }
 });
 
 // ---- 1b. tokra family pin ---------------------------------------------------------
@@ -121,13 +131,15 @@ await check('supported card: exact per-command lines + exact usage line', () => 
     assert.ok(s.includes(line), `card missing line: ${line}`);
   }
   assert.ok(s.includes(serviceUsageLine('.')), `card missing usage line: ${serviceUsageLine('.')}`);
-  // order must follow the catalog (l first, prostone last — v2.26.0)
+  // order must follow the catalog (l first, unluau last — v2.29.0)
   const first = serviceCommandLines('.')[0];
   const last = serviceCommandLines('.').at(-1);
   assert.ok(s.indexOf(first) < s.indexOf(last), 'card order must match the catalog order');
   assert.ok(first.includes('`.l` — **Environment Logger**'), `first line wrong: ${first}`);
-  assert.ok(last.includes('`.prostone` — **Prostone**'), `last line wrong: ${last}`);
-  assert.ok(serviceCommandLines('.').at(-2).includes('`.obfio` — **obfuscator.io**'), '.obfio must be penultimate');
+  assert.ok(last.includes('`.unluau` — **Unluau (Luau bytecode)**'), `last line wrong: ${last}`);
+  assert.ok(serviceCommandLines('.').at(-2).includes('`.77fuscator` — **77fuscator (.NET 8)**'), '.77fuscator must be penultimate');
+  assert.ok(serviceCommandLines('.').some((l) => l.includes('`.prostone` — **Prostone**')), '.prostone line must remain');
+  assert.ok(serviceCommandLines('.').some((l) => l.includes('`.obfio` — **obfuscator.io**')), '.obfio line must remain');
 });
 
 // ---- 3. resolveForced ------------------------------------------------------------

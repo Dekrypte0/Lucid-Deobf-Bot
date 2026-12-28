@@ -9,12 +9,14 @@ Powered by the repo-owned BypassX Rust engine (`engine/`, v0.1.0 static Lua/Luau
 ## Highlights
 
 - **Components V2 UI** — every reply is a modern Discord Components V2 card (accent-colored container, sections, separators, link buttons, inline file cards).
-- **Auto-detect with confidence %** — weighted byte-signature detection across 27 services; the bot tells you *what* obfuscated the file and *how sure* it is (e.g. `Luraph v15.2 — 96%`).
+- **Auto-detect with confidence %** — weighted byte-signature detection across 48 services; the bot tells you *what* obfuscated the file and *how sure* it is (e.g. `Luraph v15.2 — 96%`).
 - **Pure code output with one brand line** — every delivery opens with exactly one header line — `-- This File Was Deobfuscated By Lucid Deobf. discord - https://dsc.gg/luciddeobf` — followed by the deobfuscated code and nothing else. The code itself is forced through a final readable-only gate (re-indent, verify-gated) before it ships.
 - **Multi-stage recovery** — targeted family peel → generic auto pipeline (packer chains included) → full 14-family Lua sweep. Fallbacks are automatic and reported in the reply embed.
 - **Prefix + slash commands** — `.deobf` and `/deobf` both work everywhere.
 - **Dynamic constant harvest (last tier)** — for escrow/anti-tamper VM builds the bot runs ONLY the VM's decryption init inside a jailed fengari Lua VM (no host access, no network, instruction budget + hard SIGKILL) and captures the decrypted string pool — so even "impossible" builds deliver their constants instead of nothing.
 - **Honest walls** — when a build is genuinely static-proof the bot says so instead of pasting garbage back. Passthrough echo is detected and rejected.
+- **Faster + smarter pipeline (v2.29.0)** — clean, already-readable Lua/JS is recognised up front and returned verbatim as "No Obfuscation Detected"; repeat uploads are served instantly from a content-addressed LRU cache (in-flight duplicates share one execution); the family sweep runs in parallel with first-real-hit cancellation; and the jailed VM lifter throttles its scan on unsupported dispatchers, stalls out spinner samples early (IronBrew 1/2, Luraph flat spinners) and harvests partial sinks on every exit path — cutting worst-case lift runs from ~30s to seconds.
+- **Full requested family coverage (v2.29.0)** — dedicated commands/aliases for Luraph `v15.2` / `v15.1` / `v14.3` / `v14`, Hercules, Clyde, Ironveil, LuaObfuscator, Prometheus, Aqua, GoofyScator V11 and V10, LeakD, LuaST, Fulcrum (experimental), MoonSec V3 (.NET), 77fuscator (.NET 8) and **Unluau** — plus live **LeakD V.1.x** detection (header + discord invite outranks the Prometheus wrapper it inherits), truthful GoofyScator V11 best-effort routing (the vendored engine only accepts V10), and a **Unluau.CLI** Luau-bytecode decompiler adapter (`.unluau`, drop `Unluau.CLI(.exe)` into `deobfuscators/unluau/dist/` or set `UNLUAU_BIN`; `/health` reports whether it is present).
 - **24/7 keep-alive on Render free** — web service + /health checks + 9-minute self-ping through the public URL + an independent GitHub Actions ping every 10 minutes.
 - **Luraph flat-container lift + jte decompiler (v2.27.0)** — replica flat VM containers are translated straight to standard Luau v14 bytecode and decompiled to readable source by the bundled jte Rust decompiler (the Docker image builds it into `bin/jte`); MoonSec V3 detection now also scans the full buffer for watermarks outside the head/tail windows.
 - **Eight upstream deobfuscator engines vendored (v2.26.0)** — MoonSec V3 (rex-deob static devirtualizer + luadec), MoonSec V2 (Python), Prometheus, Ironveil V1, 6-Pack (GoofyScator / Hercules / IronBrew2 / LuaObfuscator.com / obfuscator.io / Xhider), 77fuscator, PSU, and MoonVeil 1.4.5 — all wired into the hardened pipeline and built/published by GitHub Actions.
@@ -44,7 +46,12 @@ Powered by the repo-owned BypassX Rust engine (`engine/`, v0.1.0 static Lua/Luau
 | **MoonVeil** | v1.4.4 / 1.4.5 → 2.0.26 (latest) | vendored `prostone4/Moonveil-1.4.5-Deobfuscator` (.NET 10; opt-in with `EXTERNAL_DYNAMIC=1` + `luau`), static envelope peel (v2.24.0 port), jailed harvest |
 | **77fuscator** | v0.4.7 → 0.6.1 (latest) | vendored `Bytecoded1337/77fuscatorDeobfuscator` (.NET 8 + unluac, `.77`); auto pipeline + dynamic harvest |
 | **Xhider** | latest | vendored .NET 8 Xhider devirtualizer (`.xh`); MoonSec-style VM |
-| **GoofyScator** | current (polymorphic VM) | vendored V10 devirtualizer (opt-in `EXTERNAL_DYNAMIC=1` + Lua runtime) + jailed harvest with executor-mock env |
+| **GoofyScator** | V10 (vendored devirtualizer) / **V11+** (best-effort) | V10 runs the vendored 6-Pack devirtualizer (opt-in `EXTERNAL_DYNAMIC=1` + Lua runtime) + jailed harvest with executor-mock env; V11+ builds are reclassified to `goofyscator_v11` and routed to the honest best-effort lane (jailed harvest + static peel) because the vendored engine only accepts V10 layouts |
+| **LeakD** | V.1.x (calibrated on V.1.0.7) | branded header + discord invite outrank the Prometheus-lineage wrapper it inherits; no LeakD-specific devirtualizer is vendored — jailed VM harvest captures decrypted chunks/strings, static peel recovers constants, `.leakd` forces the family, output is labelled partial |
+| **Aqua** | unverified builds | no verified public signature or dedicated devirtualizer confirmed yet → forced-routing-only (`.aqua`, zero auto-detect indicators) through engine peel + jailed VM harvest + static peel, honestly labelled partial |
+| **Unluau** | Luau bytecode (RSB1 containers / raw chunks) | bytecode decompiler adapter (`.unluau`): drop `Unluau.CLI(.exe)` into `deobfuscators/unluau/dist/` (or set `UNLUAU_BIN` / `UNLUAU_CLI`); without the binary the raw bytecode is delivered honestly as a binary artifact. `/health` exposes `unluau.available` |
+| **Fulcrum (experimental)** | polsec.net builds | `.fulcrum` force command + static CFF/SSA deobfuscator (`vendor/fulcrum`, Python 3); falls back to harvest/static peel |
+| **LuaST** / **Hercules** / **Clyde** / **Ironveil** / **LuaObfuscator** / **Prometheus** / **MoonSec V3 (.NET)** / **77fuscator (.NET 8)** | full-name commands + short aliases | `.luast` / `.hercules` (`.hcs`) / `.clyde` / `.ironveil` (`.iv`) / `.luaobfuscator` (`.lo`) / `.prometheus` (`.prom`) / `.moonsec_v3` (`.ms3`) / `.77fuscator` (`.77`) pin the same families through the vendored/ported engines |
 | **Ironveil** | V1 (vendored static engine, v2.24.0) / latest | V1 builds fully recovered by the vendored `nestedexpression/IronveilV1` engine (`.iv`); newer builds detected + harvested |
 | **25ms** | branded builds | detected; routes into VM peelers |
 | **Clyde** (v2.24.0 static VM inverter), **Prostone** (v2.24.0 vendored AST+VM pipeline), **LuaObfuscator.com** (v2.24.0 reconstruction + 6-Pack static engine, `.lo`; VM-mode prelude without banner also detected), **LPS** (Prometheus-lineage, payload marker detection) | latest | dedicated commands / ported lifters — auto route + fallback |
@@ -68,8 +75,8 @@ Powered by the repo-owned BypassX Rust engine (`engine/`, v0.1.0 static Lua/Luau
 | `.ping` | `/ping` | Latency |
 | `.invite` | `/invite` | Add the bot to your server |
 
-**Per-service force commands** (prefix + slash, generated from `src/service-catalog.js`):
-`.l` · `.prom` · `.ms3` · `.ms2` · `.lph` · `.tokra` · `.clyde` · `.psu` · `.ib2` · `.hcs` · `.lo` · `.mv` · `.iv` · `.77` · `.goofy` · `.xh` · `.obfio` · `.luast` · `.prostone` — each forces the pipeline onto that family even when auto-detection is unsure. Run `.families` for the full table.
+**Per-service force commands** (prefix + slash, generated from `src/service-catalog.js`, 38 entries):
+`.l` · `.prom` · `.ms3` · `.ms2` · `.lph` · `.tokra` · `.clyde` · `.psu` · `.ib2` · `.hcs` · `.lo` · `.mv` · `.iv` · `.77` · `.goofy` · `.xh` · `.obfio` · `.luast` · `.prostone` — plus the v2.29.0 full-name aliases and new families: `.luraph_v15_2` · `.luraph_v15_1` · `.luraph_v14_3` · `.luraph_v14` · `.hercules` · `.ironveil` · `.luaobfuscator` · `.prometheus` · `.aqua` · `.goofyscator_v11` · `.goofyscator_v10` · `.leakd` · `.fulcrum` · `.moonsec_v3` · `.77fuscator` · `.unluau`. Each forces the pipeline onto that family even when auto-detection is unsure; Luraph version commands also pin the version (so bannerless builds hit their dedicated lane). Run `.families` for the full table.
 
 **Owner-only** (locked to `OWNER_ID`, default `1134757298733064203` — hidden from `.help` on purpose; run `.owner` for the live control panel):
 
@@ -304,6 +311,7 @@ Render free services sleep after 15 idle minutes — three layers prevent that:
 | `EXTERNAL_ENGINES_URL` | `external-engines-v1` release | CI-built .NET upstream engine archive |
 | `EXTERNAL_BIN_DIR` | `var/external-bin` | where prebuilt upstream binaries are unpacked |
 | `EXTERNAL_DYNAMIC` | unset (off) | enable upstream engines that probe a VM in a Lua/Luau interpreter (MoonVeil 1.4.5, GoofyScator) |
+| `UNLUAU_BIN` / `UNLUAU_CLI` | — | explicit Unluau.CLI binary (`.exe` or `.dll`); otherwise looked up in `deobfuscators/unluau/dist/`, `vendor/external/unluau/`, `bin/` |
 | `MAX_UPLOAD_MB` | `10` | attachment cap |
 | `ENGINE_TIMEOUT_S` | `180` | per-run wall clock |
 
@@ -324,6 +332,8 @@ Discord (discord.js v14, Components V2 UI)
   │     ├── vendored static lifters         src/ported.js + src/ported-worker.cjs (OmniDBF)
   │     ├── webcrack worker (isolated)      src/webcrack-worker.js (obfuscator.io, JS)
   │     ├── dynamic constant harvest        src/harvest.js + src/harvester-worker.js (jailed fengari VM)
+  │     ├── Unluau bytecode decompiler      src/unluau.js      (drop-in Unluau.CLI for RSB1 / raw Luau chunks)
+  │     ├── clean-input + result cache      src/clean-input.js + src/result-cache.js (v2.29.0 fast paths)
   │     ├── Luau → Lua shim                 src/luau-shim.js   (compound-assign rewrite)
   │     └── post-process (pure output)      src/postprocess.js
   ├── Pastefy delivery                      src/pastefy.js
@@ -370,7 +380,7 @@ Built standing on excellent open-source work:
 - [Ryanabcraft/rex-deob](https://github.com/Ryanabcraft/rex-deob), [neosnappp/moonsec-v2-deobfuscator](https://github.com/neosnappp/moonsec-v2-deobfuscator), [nestedexpression/Prometheus-Deobfuscator](https://github.com/nestedexpression/Prometheus-Deobfuscator), [nestedexpression/IronveilV1](https://github.com/nestedexpression/IronveilV1), [nestedexpression/lua-deobfuscators](https://github.com/nestedexpression/lua-deobfuscators), [nestedexpression/PSU-Deobfuscator](https://github.com/nestedexpression/PSU-Deobfuscator), [Bytecoded1337/77fuscatorDeobfuscator](https://github.com/Bytecoded1337/77fuscatorDeobfuscator), [prostone4/Moonveil-1.4.5-Deobfuscator](https://github.com/prostone4/Moonveil-1.4.5-Deobfuscator) — vendored upstream engines (v2.26.0)
 - [upx/upx](https://github.com/upx/upx), [Pastefy](https://pastefy.app)
 
-**What this bot adds over the OSS bots:** 27-service detection with confidence %, Luraph v11–v15.2 recovery (wire decryption + native Rust lifter + pes-151 devirtualizer), a jailed-VM dynamic constant harvester for escrow builds, pure-output policy, honest walls/partial labelling, Components V2 UX, dual prefix/slash commands, 24/7 free-tier keep-alive, and hardened sandboxing. The bundled Rust engine is the repo-owned 0.1.0 static Lua/Luau rewriter via a CLI adapter; most VM/Python/packer recovery comes from the vendored upstream engines and ported lifters.
+**What this bot adds over the OSS bots:** 48-service detection with confidence %, Luraph v11–v15.2 recovery (wire decryption + native Rust lifter + pes-151 devirtualizer), a jailed-VM dynamic constant harvester for escrow builds, pure-output policy, honest walls/partial labelling, Components V2 UX, dual prefix/slash commands, 24/7 free-tier keep-alive, and hardened sandboxing. The bundled Rust engine is the repo-owned 0.1.0 static Lua/Luau rewriter via a CLI adapter; most VM/Python/packer recovery comes from the vendored upstream engines and ported lifters.
 
 ## License
 
