@@ -78,6 +78,26 @@ export function verifyCode(code, { lang = null, filename = '' } = {}) {
   return { status: 'unverifiable', lang: langId || '—', detail: 'no parser for this language yet' };
 }
 
+/**
+ * Reject comment-only placeholders and empty shell skeletons such as
+ * `local function main() end return main()` (e.g. LuaObfuscator's
+ * "-- empty chunk" or a static deobf that produced no body). Engine lanes
+ * use this so a non-recovery falls through instead of being delivered as a hit.
+ */
+export function hasSubstantiveLua(code) {
+  let s = String(code || '')
+    .replace(/--\[(=*)\[[\s\S]*?\]\1\]/g, '')
+    .replace(/--[^\n]*/g, '');
+  // Drop function headers; any real body remains behind and is checked below.
+  s = s.replace(/\b(?:local\s+)?function\s+[A-Za-z_]\w*\s*\([^)]*\)/g, '');
+  // Drop bare `return name()` / `return name` tails left by empty shells.
+  s = s.replace(/\breturn\s*[A-Za-z_]\w*\s*(?:\(\s*\))?\s*;?/g, '');
+  const stripped = s
+    .replace(/\b(?:local|end|do|then|else|elseif|if|and|or|not|nil|true|false)\b/g, '')
+    .replace(/[\s;(),=]/g, '');
+  return /[A-Za-z0-9_"'{}[\]]/.test(stripped);
+}
+
 export function guessVerifyLang(src, filename = '') {
   const ext = (filename.match(/\.([a-z0-9]+)$/i) || [])[1]?.toLowerCase();
   if (['lua', 'luau'].includes(ext)) return 'lua';

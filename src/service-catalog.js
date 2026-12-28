@@ -48,8 +48,8 @@ export const SERVICE_COMMANDS = [
   },
   {
     cmd: 'lph', name: 'Luraph',
-    blurb: 'Deobfuscate Any Luraph V15, V14.7, V14.8, And V14.9 File/URL',
-    slash: 'Deobfuscate Any Luraph V15, V14.7, V14.8 And V14.9 File/URL',
+    blurb: 'Deobfuscate Any Luraph V15.x (incl. v15.2), V14.7, V14.8, And V14.9 File/URL',
+    slash: 'Deobfuscate Any Luraph V15.x (incl. v15.2), V14.7, V14.8 And V14.9 File/URL',
     serviceId: 'luraph', accept: ['luraph'],
   },
   {

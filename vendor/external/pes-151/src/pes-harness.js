@@ -40,6 +40,10 @@ function _ensureExec(p) {
 let _luauExe = null;
 function findLuau() {
   if (_luauExe) return _ensureExec(_luauExe);
+  if (process.env.LUAU_BIN && fs.existsSync(process.env.LUAU_BIN)) {
+    _luauExe = _ensureExec(process.env.LUAU_BIN);
+    return _luauExe;
+  }
   const exe = process.platform === 'win32' ? 'luau.exe' : 'luau';
   const hostExe = path.join(BIN, process.platform === 'win32' ? 'pes-runner.exe' : 'pes-runner');
   if (fs.existsSync(hostExe)) { _luauExe = _ensureExec(hostExe); return _luauExe; }

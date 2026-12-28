@@ -15,37 +15,96 @@ import { logger } from './logger.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const VENDOR_ROOT = path.join(ROOT, 'vendor', 'external', '2zvh-luraph');
-const LUAU_AST = path.join(VENDOR_ROOT, 'src', 'bin', 'linux-x86_64', 'luau-ast');
+const EXE_SUFFIX = process.platform === 'win32' ? '.exe' : '';
 const BIN_CANDIDATES = [
   process.env.LURAPH_RUST_BIN,
-  path.join(ROOT, 'bin', 'luraph-deob'),
-  path.join(ROOT, 'var', 'engine', 'luraph-deob'),
-  path.join(ROOT, 'vendor', 'external', '2zvh-luraph', 'src', 'native', 'target', 'release', 'luraph-deob'),
+  path.join(ROOT, 'bin', `luraph-deob${EXE_SUFFIX}`),
+  path.join(ROOT, 'var', 'engine', `luraph-deob${EXE_SUFFIX}`),
+  path.join(ROOT, 'vendor', 'external', '2zvh-luraph', 'src', 'native', 'target', 'release', `luraph-deob${EXE_SUFFIX}`),
   '/app/bin/luraph-deob',
 ].filter(Boolean);
 let cached = null;
 
+/** Platform dir the vendored Luau builds live in (mirrors capture.rs in the
+ *  native lifter, which derives it from std::env::consts::OS/ARCH). */
+export function luauPlatformDir() {
+  const arch = process.arch === 'arm64' ? 'aarch64' : process.arch === 'x64' ? 'x86_64' : process.arch;
+  // Node's platform names differ from Rust's env::consts::OS (capture.rs):
+  // win32→windows, darwin→macos.
+  const osName = process.platform === 'win32' ? 'windows' : process.platform === 'darwin' ? 'macos' : process.platform;
+  return `${osName}-${arch}`;
+}
+
+function isExecutableFile(p) {
+  try {
+    const st = fs.statSync(p);
+    if (!st.isFile()) return false;
+    if (process.platform === 'win32') return true;
+    fs.accessSync(p, fs.constants.X_OK);
+    return true;
+  } catch { return false; }
+}
+
+/** Best-effort +x, mirroring capture.rs::executable (vendored Luau builds are
+ *  committed 100644 in git, so a Docker COPY leaves them non-executable; the
+ *  lifter chmods on its own spawns, but our AST validator must not rely on
+ *  that side effect or on install-time chmod steps). */
+export function ensureExecutable(p) {
+  if (!p || process.platform === 'win32') return p;
+  try {
+    const st = fs.statSync(p);
+    if (st.isFile() && !(st.mode & 0o111)) fs.chmodSync(p, st.mode | 0o111);
+  } catch { /* read-only fs: spawn will surface the real error */ }
+  return p;
+}
+
+/**
+ * Resolve a runnable vendored Luau binary ('luau' or 'luau-ast') for this
+ * platform. Honours LUAU_BIN / LUAU_AST_BIN (same overrides the native lifter
+ * honours), then the vendored 2zvh builds, then the older luraph-v15 builds.
+ */
+export function resolveLuauBinary(name) {
+  const override = name === 'luau-ast' ? process.env.LUAU_AST_BIN : process.env.LUAU_BIN;
+  const candidates = [
+    override,
+    path.join(VENDOR_ROOT, 'src', 'bin', luauPlatformDir(), `${name}${EXE_SUFFIX}`),
+    path.join(ROOT, 'vendor', 'luraph-v15', 'bin', `${name}${EXE_SUFFIX}`),
+    path.join(ROOT, 'bin', `${name}${EXE_SUFFIX}`),
+  ].filter(Boolean);
+  for (const candidate of candidates) {
+    try {
+      if (fs.statSync(candidate).isFile()) return ensureExecutable(candidate);
+    } catch { /* try next */ }
+  }
+  return null;
+}
+
+export const LUAU_AST = resolveLuauBinary('luau-ast');
+
 export function probeLuraphRust() {
   if (cached) return cached;
-  const binary = BIN_CANDIDATES.find((p) => {
-    try { fs.accessSync(p, fs.constants.X_OK); return true; } catch { return false; }
-  }) || null;
+  const binary = BIN_CANDIDATES.find(isExecutableFile) || null;
+  const luau = resolveLuauBinary('luau');
+  const luauAst = resolveLuauBinary('luau-ast');
   const runtimeOk = fs.existsSync(path.join(VENDOR_ROOT, 'src', 'runtime', 'envlog.luau'))
-    && fs.existsSync(path.join(VENDOR_ROOT, 'src', 'bin', 'linux-x86_64', 'luau'))
-    && fs.existsSync(LUAU_AST);
+    && Boolean(luau && luauAst);
   cached = {
     available: Boolean(binary && runtimeOk),
     binary,
-    reason: !binary ? 'native Luraph VM binary not built' : !runtimeOk ? 'vendored Luau runtime files missing' : 'ok',
+    luauBin: luau,
+    luauAstBin: luauAst,
+    reason: !binary ? 'native Luraph VM binary not built' : !runtimeOk ? 'vendored Luau runtime files missing for this platform' : 'ok',
   };
   return cached;
 }
 
-async function astValid(source) {
+export async function astValid(source) {
+  const astBin = resolveLuauBinary('luau-ast');
+  if (!astBin) return false;
   const input = path.join(os.tmpdir(), `bx-luraph-check-${process.pid}-${Date.now()}.luau`);
   try {
     await fsp.writeFile(input, source, { mode: 0o600 });
-    const result = await spawnHardened(LUAU_AST, [input], {
+    const result = await spawnHardened(astBin, [input], {
       cwd: VENDOR_ROOT,
       timeoutMs: 30_000,
       maxBuffer: 64 * 1024 * 1024,
@@ -92,6 +151,12 @@ export async function runLuraphRust(sampleText, {
       timeoutMs,
       maxBuffer: 32 * 1024 * 1024,
       label: 'luraph-rust-vm',
+      // Same binaries the JS side validated with — the lifter honours
+      // LUAU_BIN / LUAU_AST_BIN overrides over its platform defaults.
+      extraEnv: {
+        ...(probe.luauBin ? { LUAU_BIN: probe.luauBin } : {}),
+        ...(probe.luauAstBin ? { LUAU_AST_BIN: probe.luauAstBin } : {}),
+      },
     });
     const lines = `${proc.stdout || ''}\n${proc.stderr || ''}`.split(/\r?\n/);
     const events = [];

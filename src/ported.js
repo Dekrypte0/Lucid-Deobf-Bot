@@ -30,6 +30,7 @@
  */
 import { spawnHardened } from './security.js';
 import { logger } from './logger.js';
+import { hasSubstantiveLua } from './validate.js';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -116,6 +117,11 @@ export async function runPorted(serviceId, inputPath, { timeoutMs = 180_000, max
   }
   if (!parsed.ok) {
     return { ok: false, error: String(parsed.error || 'ported deobfuscator failed').slice(0, 500), meta: parsed.meta, how: fam.how };
+  }
+  // Placeholder-only results ("-- empty chunk", an empty `main()` shell) are
+  // not recovered source — report a miss so the next lane gets a turn.
+  if (!hasSubstantiveLua(parsed.output)) {
+    return { ok: false, error: `ported ${serviceId} produced only placeholder/skeleton output`, meta: parsed.meta, how: fam.how };
   }
   logger.info({ serviceId, ms: Date.now() - t0, out: parsed.output?.length ?? 0 }, 'ported: hit');
   return { ok: true, output: parsed.output, stats: parsed.stats || null, meta: parsed.meta, how: fam.how };

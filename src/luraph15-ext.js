@@ -27,8 +27,9 @@ import { spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { spawnHardened } from './security.js';
-import { verifyCode } from './validate.js';
+import { verifyCode, hasSubstantiveLua } from './validate.js';
 import { logger } from './logger.js';
+import { resolveLuauBinary } from './luraph-rust.js';
 
 const VENDOR_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'vendor', 'luraph-v15');
 const DEOB_JS = path.join(VENDOR_DIR, 'deob.js');
@@ -54,8 +55,8 @@ export function probeExtEngine() {
   let reason = 'ok';
   try {
     if (!fs.existsSync(DEOB_JS)) reason = 'vendored engine missing';
-    else if (!fs.existsSync(path.join(VENDOR_DIR, 'bin', 'luau'))) reason = 'vendored luau missing';
-    else if (!fs.existsSync(path.join(VENDOR_DIR, 'bin', 'luau-ast'))) reason = 'vendored luau-ast missing';
+    else if (!resolveLuauBinary('luau')) reason = 'no runnable luau runtime (set LUAU_BIN)';
+    else if (!resolveLuauBinary('luau-ast')) reason = 'no runnable luau-ast runtime (set LUAU_AST_BIN)';
     else if (!findPython()) reason = 'python3 not available on host';
   } catch (e) {
     reason = String(e.message || e).slice(0, 80);
@@ -91,11 +92,17 @@ async function runExtPhase(sampleText, { timeoutMs = 150_000, version = 'v15', e
   ];
   const t0 = Date.now();
   try {
+    const luau = resolveLuauBinary('luau');
+    const luauAst = resolveLuauBinary('luau-ast');
+    const extraEnv = {};
+    if (luau) extraEnv.LUAU_BIN = luau;
+    if (luauAst) extraEnv.LUAU_AST_BIN = luauAst;
     const r = await spawnHardened(process.execPath, args, {
       cwd: dir,
       timeoutMs,
       maxBuffer: 64 * 1024 * 1024,
       label,
+      extraEnv,
     });
     const seconds = Math.round((Date.now() - t0) / 100) / 10;
     const stdout = (r.stdout || '').toString('utf8');
@@ -110,26 +117,39 @@ async function runExtPhase(sampleText, { timeoutMs = 150_000, version = 'v15', e
     if (!code) return null;
     if (code.includes('\u0000')) return null;          // behaviour-trace internals
     if (code === sampleText) return null;               // pass-through, nothing recovered
+    // Comment-only diagnostics (e.g. a stack-trace frame list from an
+    // erred emulator run) are not recovered source — reject so the lane
+    // falls through instead of advertising them as a devirtualization.
+    if (!hasSubstantiveLua(code)) return null;
     const verification = verifyCode(code, { lang: 'lua', filename: 'luraph15-ext.lua' });
     if (verification.status !== 'verified') return null;
 
-    const fnM = /(\d+) functions?, \d+ unlifted/.exec(diagnostics);
+    const fnM = /(\d+) functions?(?: \([^)]*\))?, (\d+) unlifted blocks?/.exec(diagnostics);
     const fns = fnM ? Number(fnM[1]) : null;
+    const unlifted = fnM ? Number(fnM[2]) : null;
     const stmtM = /(\d+) statements recorded/.exec(diagnostics);
     const stmts = stmtM ? Number(stmtM[1]) : null;
-    const trace = extraArgs.includes('--no-devirt');
     const statusM = /run status:\s*([^\r\n]+)/i.exec(diagnostics);
     const runStatus = statusM ? statusM[1].trim() : null;
+    // The engine writes a behaviour trace to -o whenever its CFG lift fails,
+    // even without --no-devirt (empty lift, nil-call guard, rejected v14
+    // scaffold, payload-only trace recovery). Read the diagnostics instead of
+    // assuming the first phase is a devirtualization — otherwise a partial
+    // trace gets advertised as a complete CFG+SSA lift.
+    const traceFallback = /devirtuali[sz]ation produced no output|devirtualized output is broken|writing (?:the )?behaviour trace|payload-attributed recovery from trace|rejected devirtualized output/i.test(diagnostics);
+    const trace = extraArgs.includes('--no-devirt') || traceFallback;
     const traceComplete = !trace || /^finished\b/i.test(runStatus || '');
     return {
       code,
       seconds,
       phase: trace ? 'trace' : 'devirt',
-      complete: traceComplete,
+      complete: trace ? traceComplete : true,
+      functions: fns,
+      unlifted,
       runStatus,
       how: trace
         ? `${traceComplete ? 'source' : 'PARTIAL executed statements'} via vendored Luraph ${version} engine — behaviour-trace recovery${stmts ? `, ${stmts} statements recorded` : ''}${runStatus ? `, run ${runStatus}` : ''} (${seconds}s)`
-        : `source via vendored Luraph v15 devirtualizer (CFG+SSA lift${fns ? `, ${fns} functions` : ''}, ${seconds}s)`,
+        : `source via vendored Luraph v15 devirtualizer (CFG+SSA lift${fns !== null ? `, ${fns} functions` : ''}${unlifted !== null ? `, ${unlifted} unlifted blocks` : ''}, ${seconds}s)`,
       verification,
     };
   } catch {
@@ -236,8 +256,9 @@ export async function runExtTrace(sampleText, {
   try { harnessMod = require(VENDOR_DIR + '/src/harness.js'); } catch { return null; }
   if (!harnessMod || typeof harnessMod.buildHarness !== 'function') return null;
 
-  const luauBin = path.join(VENDOR_DIR, 'bin', 'luau');
-  if (!fs.existsSync(luauBin)) return null;
+  let luauBin = null;
+  try { luauBin = harnessMod.findLuau(); } catch { luauBin = resolveLuauBinary('luau'); }
+  if (!luauBin || !fs.existsSync(luauBin)) return null;
 
   const mkCfg = (httpAnswers) => {
     const cfg = {

@@ -17,7 +17,7 @@ import { resolveForced } from './service-catalog.js';
 import * as engine from './engine.js';
 import { postprocessFile, beautifyCode } from './postprocess.js';
 import { spawnHardened } from './security.js';
-import { harvestConstants, harvestToLua, liftVM } from './harvest.js';
+import { harvestConstants, harvestToLua, liftVM, reconstructPool } from './harvest.js';
 import { hasLua53, runLua53Jailed } from './lua53-runner.js';
 import { hasFulcrum, deobfuscateFulcrum } from './fulcrum.js';
 import { hasCenturion, deobfuscateCenturion } from './centurion.js';
@@ -268,6 +268,32 @@ function annotateResidual(r, passes, res) {
   r.partialNote = r.partialNote ? `${r.partialNote} ${extra}` : extra;
 }
 
+/** Parse a Luraph version string ("v15.2", "14.7", "v16") → {major, minor} | null. */
+export function parseLuraphVersion(version) {
+  const m = /^v?(\d+)(?:\.(\d+))?/i.exec(String(version || '').trim());
+  if (!m) return null;
+  return { major: Number(m[1]), minor: m[2] === undefined ? 0 : Number(m[2]) };
+}
+
+/** True when the detected Luraph major is >= 15 (v15.x and any future major
+ *  take the dedicated v15 recovery lane first; engines miss honestly). */
+export function isLuraphV15Plus(version) {
+  const v = parseLuraphVersion(version);
+  return Boolean(v && v.major >= 15);
+}
+
+/** True for Luraph >= v15.2 — the layout generation pes-151 targets. */
+export function isLuraphV152Plus(version) {
+  const v = parseLuraphVersion(version);
+  return Boolean(v && (v.major > 15 || (v.major === 15 && v.minor >= 2)));
+}
+
+/** True when version is Luraph v14.<minor in [lo,hi]>. */
+export function isLuraphV14Minor(version, lo, hi) {
+  const v = parseLuraphVersion(version);
+  return Boolean(v && v.major === 14 && v.minor >= lo && v.minor <= hi);
+}
+
 /**
  * Single peel pass — one detect → route → engine run → fallbacks cycle over
  * the CURRENT buffer. Returns the same result document as v2.3.0.
@@ -361,6 +387,40 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
       let outcome = null;
       let portedMissNote = null; // v2.24.0: stub/miss message from the vendored lifter
       let externalMissNote = null; // v2.26.0: upstream engine unavailable/diagnostic
+      // Best verified-but-incomplete Luraph recovery seen so far (native Rust
+      // partial lift or pes-151 trace/partial). Retained across the generic
+      // chain so it can be delivered — honestly labelled — instead of the
+      // static peel when nothing completes. Complete results return early
+      // and never reach this.
+      let luraphPartial = null;
+      const keepLuraphPartial = (cand) => {
+        if (!cand?.code) return;
+        if (!luraphPartial || (cand.functions || 0) > (luraphPartial.functions || 0)) {
+          luraphPartial = cand;
+        }
+      };
+      const buildPartialReturn = async () => {
+        // Only meaningful partials preempt the static peel: a 0-function
+        // stub trace carries less signal than the peel's string/constant
+        // inventory, so keep the peel for those.
+        if (!luraphPartial?.code) return null;
+        if (!((luraphPartial.functions || 0) > 0 || luraphPartial.code.length >= 2000)) return null;
+        stage('luraph15:partial-return', `delivering verified partial recovery instead of static peel — ${luraphPartial.how}`);
+        return {
+          ok: true,
+          code: luraphPartial.code,
+          binaryOutput: false,
+          outputBuffer: null,
+          codeName: 'recovered-partial.lua',
+          detected, stages, durationMs: Date.now() - t0, lang,
+          verification: luraphPartial.verification || verifyCode(luraphPartial.code, { lang: 'lua', filename: 'recovered-partial.lua' }),
+          originalSize: buffer.length,
+          recoveredSize: luraphPartial.code.length,
+          how: luraphPartial.how,
+          partialNote: luraphPartial.partialNote,
+          engine: await engine.probe(),
+        };
+      };
       const route = pickRoute(detected, lang, buffer);
       stage('detect', `${detected.name} ${detected.version || ''} (${detected.confidence}%) → route ${route}${forcedSvc ? ` [forced via .${forced.tag}]` : ''}`);
 
@@ -369,7 +429,7 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
       // budget before this known-good recovery is reached. Misses still fall
       // through to the existing engine and jailed-VM chain.
       const priorityLuraph15 = (detected.id === 'luraph' || detected.id === 'tokrascript')
-        && /^v15/i.test(detected.version || '') && lang === 'lua';
+        && isLuraphV15Plus(detected.version) && lang === 'lua';
       if (priorityLuraph15) {
         // Try the native Rust VM lifter first. This is the full capture + CFG/SSA
         // engine; the older Node/Python adapter below is a complementary
@@ -395,8 +455,68 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
             };
           }
           stage('luraph15:rustvm-miss', rustVm?.how || 'native VM lifter unavailable or produced no verified full lift');
+          if (rustVm?.code && !rustVm.complete) {
+            // Verified but incomplete: keep as honest-partial candidate
+            // instead of discarding it if every later engine also misses.
+            keepLuraphPartial({
+              code: rustVm.code,
+              functions: rustVm.functions || 0,
+              verification: rustVm.verification,
+              how: `Luraph ${detected.version || 'v15.x'} partial recovery (native Rust VM ${rustVm.phase === 'trace' ? 'behaviour trace' : 'incomplete CFG/SSA lift'}: ${rustVm.functions || 0} functions, ${rustVm.unlifted ?? '?'} unlifted blocks)`,
+              partialNote: `Only a partial recovery was produced by the native offline VM lifter (${rustVm.functions || 0} functions, ${rustVm.unlifted ?? '?'} unlifted blocks${rustVm.unliftedDetails?.length ? `; e.g. ${rustVm.unliftedDetails[0]}` : ''}). This is not guaranteed complete source.`,
+            });
+          }
         } catch (e) {
           stage('luraph15:rustvm-miss', String(e?.message || e).slice(0, 140));
+        }
+        // v15.2 layout (outer factory + maker returning the VM closure
+        // directly) is what pes-151 targets; the v15.1-era engines above
+        // miss it. For v15.2 run pes BEFORE the older ext engine; for
+        // v15/v15.1 keep ext first and use pes only as a bounded fallback.
+        // Each engine runs at most once here, sized by the remaining budget.
+        const isV152 = isLuraphV152Plus(detected.version);
+        const remainingMs = () => deadline - Date.now();
+        const tryPes152 = async () => {
+          stage('luraph15:pes-attempt', 'vendored pes-151 v15.2 devirtualizer (offline harness)');
+          try {
+            const { runPes152 } = await import('./luraph152-pes.js');
+            const pes = await runPes152(working.toString('utf8'), {
+              timeoutMs: Math.min(Math.max(20_000, remainingMs() - 35_000), 70_000),
+              version: detected.version || 'v15.2',
+            });
+            if (pes?.complete) {
+              stage('luraph15:pes-hit', `${pes.code.length} bytes — ${pes.how}`);
+              const post = postprocessFile('recovered.lua', Buffer.from(pes.code, 'utf8'));
+              return {
+                ok: true, code: post.data.toString('utf8'), binaryOutput: false,
+                outputBuffer: null, codeName: 'recovered.lua', detected, stages,
+                durationMs: Date.now() - t0, lang, verification: pes.verification,
+                originalSize: buffer.length, recoveredSize: post.data.length,
+                how: `Luraph ${detected.version || 'v15.2'} devirtualization (vendored pes-151 CFG+SSA lift)`,
+                partialNote: `Source reconstructed by the vendored pes-151 offline devirtualizer (${pes.how}).`,
+                engine: await engine.probe(),
+              };
+            }
+            if (pes?.code) {
+              stage('luraph15:pes-partial', pes.how);
+              keepLuraphPartial({
+                code: pes.code,
+                functions: pes.functions || 0,
+                verification: pes.verification,
+                how: `Luraph ${detected.version || 'v15.2'} partial recovery (vendored pes-151 ${pes.phase === 'trace' ? 'behaviour trace' : 'incomplete lift'}: ${pes.functions || 0} functions, ${pes.unlifted ?? '?'} unlifted)`,
+                partialNote: `Only a partial recovery was produced by the vendored pes-151 devirtualizer (${pes.functions || 0} functions, ${pes.unlifted ?? '?'} unlifted blocks). ${pes.phase === 'trace' ? 'This is a behaviour trace of what executed in the offline harness, not complete source.' : 'This is not guaranteed complete source.'}`,
+              });
+            } else {
+              stage('luraph15:pes-miss', 'pes-151 unavailable or produced no verified output');
+            }
+          } catch (e) {
+            stage('luraph15:pes-miss', String(e?.message || e).slice(0, 140));
+          }
+          return null;
+        };
+        if (isV152) {
+          const pesHit = await tryPes152();
+          if (pesHit) return pesHit;
         }
         stage('luraph15:ext-attempt', 'priority offline v15 recovery before generic engines');
         try {
@@ -429,6 +549,12 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
           stage('luraph15:ext-miss', 'priority offline devirtualizer did not match; continuing generic recovery');
         } catch (e) {
           stage('luraph15:ext-miss', String(e?.message || e).slice(0, 120));
+        }
+        if (!isV152 && remainingMs() > 45_000) {
+          // v15/v15.1 layouts the ext engine missed sometimes still lift in
+          // pes-151 (different vmmap/driver generation). Bounded, once.
+          const pesHit = await tryPes152();
+          if (pesHit) return pesHit;
         }
       }
 
@@ -476,9 +602,12 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
         }
         stage('centurion:miss', 'falling through to standard pipeline');
       }
-      if ((detected.id === 'luraph' || detected.id === 'tokrascript') && /^v?14\.[6-9]/.test(detected.version || '') && hasLuraph14x()) {
+      if ((detected.id === 'luraph' || detected.id === 'tokrascript') && isLuraphV14Minor(detected.version, 6, 99) && hasLuraph14x()) {
         stage('luraph14x', `hybrid CFG+trace devirtualizer (${detected.version})`);
-        const l14x = await deobfuscateLuraph14x(working.toString('utf8'), { version: detected.version, filename, timeoutMs: Math.min(CONFIG.engineTimeoutMs, 120_000) });
+        // Bound this lane to half the engine budget: a miss must leave room
+        // for the jailed VM capture lane (which recovers v14.8 at load()).
+        const l14xBudget = Math.max(15_000, Math.min(45_000, Math.floor(CONFIG.engineTimeoutMs * 0.5)));
+        const l14x = await deobfuscateLuraph14x(working.toString('utf8'), { version: detected.version, filename, timeoutMs: l14xBudget });
         if (l14x && l14x.ok && l14x.code) {
           stage('luraph14x:hit', `${l14x.code.length} bytes — ${l14x.how}`);
           return {
@@ -492,6 +621,9 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
             originalSize: buffer.length,
             recoveredSize: l14x.code.length,
             how: l14x.how,
+            ...(l14x.partial ? {
+              partialNote: 'Behaviour trace only: statements observed during the emulated run are re-emitted; untaken branches are missing, so this is not complete source.',
+            } : { partialNote: 'Source lifted statically by the hybrid CFG+trace devirtualizer; verify against runtime behaviour.' }),
             engine: await engine.probe(),
           };
         }
@@ -540,7 +672,7 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
         // Last tier: jailed dynamic constant harvest (escrow builds decrypt
         // their string pool at VM init — capture it without running anything
         // outside the sandbox).
-        const h = await tryHarvest(inputPath, detected, lang, stage, stages, t0, buffer, filename);
+        const h = await tryHarvest(inputPath, detected, lang, stage, stages, t0, buffer, filename, deadline);
         if (h) return h;
         // v2.24.0: vendored OmniDBF static lifter (MoonVeil envelope peel and
         // any non-PORTED_FIRST family). Skip if route === 'ported' already ran it.
@@ -552,7 +684,7 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
           const pfb = await tryPorted(inputPath, detected, stage, stages, t0, buffer, lang);
           if (pfb) return pfb;
         }
-        if ((detected.id === 'luraph' || detected.id === 'tokrascript') && /^v?14\.[1-3]/.test(detected.version || '') && hasLuraph143()) {
+        if ((detected.id === 'luraph' || detected.id === 'tokrascript') && isLuraphV14Minor(detected.version, 1, 3) && hasLuraph143()) {
           stage('luraph143', `Luraph ${detected.version} static payload decoder & disassembler`);
           const l143 = await deobfuscateLuraph143(working.toString('utf8'), { timeoutMs: 60_000 });
           if (l143 && l143.ok && l143.code) {
@@ -574,6 +706,10 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
           }
           stage('luraph143:miss', 'static v14.3 decode yielded no payload');
         }
+        // A verified partial Luraph recovery beats the static peel: it is
+        // real lifted/traced source, honestly labelled as partial.
+        const partial1 = await buildPartialReturn();
+        if (partial1) return partial1;
         // FINAL FALLBACK: unconditional pure-JS static peel. No walls — every
         // supported service produces output. The user always gets a paste with
         // every recoverable string, decoded payload, function name and numeric
@@ -659,7 +795,7 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
       if (!picked) {
         // Every candidate was a passthrough echo — try the dynamic harvester.
         stage('passthrough-guard', 'all engine outputs identical to input');
-        const h = await tryHarvest(inputPath, detected, lang, stage, stages, t0, buffer, filename);
+        const h = await tryHarvest(inputPath, detected, lang, stage, stages, t0, buffer, filename, deadline);
         if (h) return h;
         // v2.26.0: upstream external engine fallback (passthrough path too).
         if (route !== 'external') {
@@ -669,6 +805,8 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
         // v2.24.0: vendored static lifter fallback (passthrough path too).
         const pfb = await tryPorted(inputPath, detected, stage, stages, t0, buffer, lang);
         if (pfb) return pfb;
+        const partial2 = await buildPartialReturn();
+        if (partial2) return partial2;
         // FINAL FALLBACK: unconditional pure-JS static peel. No walls here
         // either — passthrough echoes mean the engine returned the input
         // verbatim, so the static peel is the honest, useful output.
@@ -719,7 +857,7 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
       // payload inventory) applies verbatim; only the id differs.
       if ((detected.id === 'luraph' || detected.id === 'tokrascript') && !binaryOutput) {
         const verStr = detected.version || '';
-        const isV15 = verStr.startsWith('v15');
+        const isV15 = isLuraphV15Plus(verStr);
         const isV14OrTokra = /^v1[0-4]/.test(verStr) || detected.id === 'tokrascript';
         const budgetLeft = () => Math.max(15_000, CONFIG.engineTimeoutMs - (Date.now() - t0));
 
@@ -767,7 +905,7 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
             stage('luraph15:ext:miss', 'vendored engine could not lift this layout');
           }
 
-          const h = await runLift(inputPath, detected, stage);
+          const h = await runLift(inputPath, detected, stage, deadline);
           // v2.18.2 — Luraph v14.7 wire: the worker statically unwrapped the
           // base85+LZMA wire (VM interpreter source + program bytecode + full
           // constant pool).
@@ -1202,10 +1340,10 @@ export function isOpaqueLuaVmCandidate(buffer) {
   return numeric >= 100 && locals + shortAssignments >= 80 && (vmShape || numeric >= 300);
 }
 
-async function tryHarvest(inputPath, detected, lang, stage, stages, t0, inBuffer, filename) {
+async function tryHarvest(inputPath, detected, lang, stage, stages, t0, inBuffer, filename, deadline = Infinity) {
   const eligible = (lang === 'lua' && HARVEST_ELIGIBLE.has(detected.id)) || lang === 'unknown';
   if (!eligible) return null;
-  const knownLuraph15 = (detected.id === 'luraph' || detected.id === 'tokrascript') && /^v15/i.test(detected.version || '');
+  const knownLuraph15 = (detected.id === 'luraph' || detected.id === 'tokrascript') && isLuraphV15Plus(detected.version);
   // Bannerless, dense numeric Lua VMs get a cautious Luraph attempt too. The
   // source is still handled inside the dedicated offline emulator; this is a
   // family candidate, not a confident detector claim.
@@ -1216,8 +1354,11 @@ async function tryHarvest(inputPath, detected, lang, stage, stages, t0, inBuffer
       : 'dedicated offline v15 devirtualizer before generic VM capture');
     try {
       const { runExtDeobf } = await import('./luraph15-ext.js');
+      const extBudget = Number.isFinite(deadline)
+        ? Math.max(5_000, Math.min(CONFIG.engineTimeoutMs, 60_000, deadline - Date.now() - 10_000))
+        : Math.min(CONFIG.engineTimeoutMs, 60_000);
       const ext = await runExtDeobf(inBuffer.toString('utf8'), {
-        timeoutMs: Math.min(CONFIG.engineTimeoutMs, 60_000),
+        timeoutMs: extBudget,
         version: detected.version || 'v15',
       });
       if (ext?.code) {
@@ -1254,7 +1395,7 @@ async function tryHarvest(inputPath, detected, lang, stage, stages, t0, inBuffer
   // v1.9.0: the lifting worker supersedes the plain harvester — it does
   // everything the harvester does (load()-chunk capture, string sinks) PLUS
   // VM state capture + behavioral opcode probing for devirtualization.
-  const h = await runLift(inputPath, detected, stage);
+  const h = await runLift(inputPath, detected, stage, deadline);
   if (!h) return null;
   // Chunk artifact first — full source/bytecode beats everything.
   const art = pickChunkArtifact(h);
@@ -1312,37 +1453,47 @@ async function tryHarvest(inputPath, detected, lang, stage, stages, t0, inBuffer
 
 /** Run the jailed lifting worker; returns the raw result or null (no stage output).
  *  A HIT is ≥3 recovered pool strings OR any captured load()-chunk OR a lift snapshot. */
-async function runHarvest(inputPath, detected, stage) {
-  return runLift(inputPath, detected, stage);
+async function runHarvest(inputPath, detected, stage, deadline = Infinity) {
+  return runLift(inputPath, detected, stage, deadline);
 }
 
 /** Run the jailed lifting worker; returns the raw result or null (no stage output).
  *  A HIT is ≥3 recovered pool strings OR any captured load()-chunk OR a lift snapshot. */
-async function runLift(inputPath, detected, stage) {
+async function runLift(inputPath, detected, stage, deadline = Infinity) {
   stage('vm-lift', 'jailed VM run — chunk capture + state capture + behavioral opcode probing');
   try {
     // Dedicated Luraph recovery has already had first shot. Keep the generic
     // jailed worker time-bounded; its child heap is capped separately to avoid
     // OOM-killing the bot, and a clean miss continues to static output.
-    const timeoutMs = Math.min(CONFIG.engineTimeoutMs, 120_000);
+    // Never let this last-tier lane consume the whole outer budget: leave
+    // headroom so the unconditional static peel always gets its turn.
+    let timeoutMs = Math.min(CONFIG.engineTimeoutMs, 120_000);
+    if (Number.isFinite(deadline)) {
+      timeoutMs = Math.max(2_000, Math.min(timeoutMs, deadline - Date.now() - 10_000));
+    }
     const h = await liftVM(inputPath, { timeoutMs });
     const nStrings = (h.strings || []).length;
+    // Raw string-sink captures include jail/runtime noise that reconstructPool
+    // drops. A "hit" whose delivered pool is empty (e.g. only self-noise) must
+    // not be promoted — it would hand back an empty STRINGS table as recovery.
+    const keptStrings = reconstructPool(h.strings || []).kept.length;
     const nChunks = (h.chunks || []).length;
     const hasSnap = Boolean(h.lift && h.lift.snap);
-    if (!h.ok || (nStrings < 3 && nChunks === 0 && !hasSnap)) {
+    if (!h.ok || ((nStrings < 3 || keptStrings === 0) && nChunks === 0 && !hasSnap)) {
       if (hasLua53()) {
-        const l53 = await runLua53Jailed(inputPath, { timeoutMs: Math.min(CONFIG.engineTimeoutMs, 30_000) });
+        const l53 = await runLua53Jailed(inputPath, { timeoutMs: Math.min(timeoutMs, 30_000) });
         const lStrings = (l53.strings || []).length;
+        const lKept = reconstructPool(l53.strings || []).kept.length;
         const lChunks = (l53.chunks || []).length;
-        if (l53.ok && (lStrings >= 3 || lChunks > 0)) {
-          stage('vm-lift:hit', `${lStrings} strings decrypted, ${lChunks} load()-chunks captured (64-bit Lua 5.3 jail)`);
+        if (l53.ok && ((lStrings >= 3 && lKept > 0) || lChunks > 0)) {
+          stage('vm-lift:hit', `${lKept} pool strings decrypted, ${lChunks} load()-chunks captured (64-bit Lua 5.3 jail)`);
           return { ...l53, lift: null };
         }
       }
-      stage('vm-lift:miss', h.error || `only ${nStrings} strings, ${nChunks} chunks, snap=${hasSnap}`);
+      stage('vm-lift:miss', h.error || `only ${nStrings} raw / ${keptStrings} usable strings, ${nChunks} chunks, snap=${hasSnap}`);
       return null;
     }
-    stage('vm-lift:hit', `${nStrings} strings decrypted, ${nChunks} load()-chunks captured, VM state ${hasSnap ? 'captured' : 'not sighted'}${h.ran ? '' : ' (VM init incomplete)'}`);
+    stage('vm-lift:hit', `${keptStrings} pool strings decrypted (${nStrings} raw), ${nChunks} load()-chunks captured, VM state ${hasSnap ? 'captured' : 'not sighted'}${h.ran ? '' : ' (VM init incomplete)'}`);
     return h;
   } catch (e) {
     stage('vm-lift:miss', String(e.message || e).slice(0, 120));
@@ -1363,6 +1514,7 @@ const ENGINE_FAMILY_BY_DETECT_ID = {
   psu: 'psu',
   boronide: 'boronide',
   darksec: 'dark-sec',
+  lps: 'prometheus',
   luaobfuscator_com: 'luaobfuscator-com',
   wearedevs: 'wearedevs',
   slua: 'slua',

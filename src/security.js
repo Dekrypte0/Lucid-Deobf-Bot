@@ -78,9 +78,23 @@ process.once('SIGTERM', () => termHandler('SIGTERM'));
  * Spawn a process with all hardening applied.
  * Resolves { code, stdout, stderr, killed, pid }.
  */
-export function spawnHardened(binaryPath, args, { cwd, timeoutMs = 120_000, maxBuffer = 32 * 1024 * 1024, label = 'proc', killSignal = 'SIGKILL' } = {}) {
+const EXTRA_ENV_ALLOWLIST = new Set([
+  'PATH', 'LUAU_BIN', 'LUAU_AST_BIN', 'PYTHON_BIN', 'PYTHONDONTWRITEBYTECODE', 'DEOB_ROOT',
+]);
+
+export function spawnHardened(binaryPath, args, { cwd, timeoutMs = 120_000, maxBuffer = 32 * 1024 * 1024, label = 'proc', killSignal = 'SIGKILL', extraEnv = null } = {}) {
   const safeArgs = validateArgs(args);
   const env = buildSandboxEnv();
+  // Callers may add a small allowlist of tool-resolution vars (interpreter
+  // paths for vendored engines). Deny-listed/secret-shaped keys still never
+  // reach the child.
+  if (extraEnv && typeof extraEnv === 'object') {
+    for (const [key, value] of Object.entries(extraEnv)) {
+      if (!EXTRA_ENV_ALLOWLIST.has(key) || typeof value !== 'string' || !value || /[\0\r\n]/.test(value)) continue;
+      if (ENV_DENYLIST.has(key) || /(?:^|_)(TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|PRIVATE_KEY)(?:$|_)/i.test(key)) continue;
+      env[key] = value;
+    }
+  }
   return new Promise((resolve) => {
     let child;
     try {

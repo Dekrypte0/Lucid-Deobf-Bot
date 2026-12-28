@@ -23,18 +23,57 @@ export function findPython() {
   return _python;
 }
 
+const EXE_SUFFIX = process.platform === 'win32' ? '.exe' : '';
+function luauPlatformDir() {
+  const arch = process.arch === 'arm64' ? 'aarch64' : process.arch === 'x64' ? 'x86_64' : process.arch;
+  const osName = process.platform === 'win32' ? 'windows' : process.platform === 'darwin' ? 'macos' : process.platform;
+  return `${osName}-${arch}`;
+}
+
+/** Resolve a runnable Luau binary on this host: explicit override, the
+ *  platform-matched 2zvh builds, then the legacy luraph-v15 bin dir. */
+export function resolveLuauRuntime(name) {
+  const override = name === 'luau-ast' ? process.env.LUAU_AST_BIN : process.env.LUAU_BIN;
+  const candidates = [
+    override,
+    path.join(VENDOR_ROOT, 'external', '2zvh-luraph', 'src', 'bin', luauPlatformDir(), `${name}${EXE_SUFFIX}`),
+    path.join(LUAU_BIN_DIR, `${name}${EXE_SUFFIX}`),
+  ].filter(Boolean);
+  for (const candidate of candidates) {
+    try {
+      if (!fs.statSync(candidate).isFile()) continue;
+      if (process.platform !== 'win32') fs.chmodSync(candidate, fs.statSync(candidate).mode | 0o111);
+      return candidate;
+    } catch { /* next */ }
+  }
+  return null;
+}
+
 let _luauPair = undefined;
-export function hasRunnableLuauPair() {
-  if (_luauPair !== undefined) return _luauPair;
-  const luau = path.join(LUAU_BIN_DIR, 'luau');
-  const ast = path.join(LUAU_BIN_DIR, 'luau-ast');
+let _luauPairInfo = null;
+export function luauPairInfo() {
+  if (_luauPair !== undefined) return _luauPairInfo;
+  _luauPair = false;
+  _luauPairInfo = null;
+  const luau = resolveLuauRuntime('luau');
+  const ast = resolveLuauRuntime('luau-ast');
   try {
-    if (!fs.existsSync(luau) || !fs.existsSync(ast)) { _luauPair = false; return false; }
+    if (!luau || !ast) return _luauPairInfo;
     const r1 = spawnSync(luau, ['-h'], { encoding: 'utf8', timeout: 3000 });
     const r2 = spawnSync(ast, ['-h'], { encoding: 'utf8', timeout: 3000 });
     _luauPair = !r1.error && !r2.error;
+    if (_luauPair) _luauPairInfo = { luau, ast, dir: path.dirname(luau) };
   } catch {
     _luauPair = false;
   }
-  return _luauPair;
+  return _luauPairInfo;
+}
+
+export function hasRunnableLuauPair() {
+  return Boolean(luauPairInfo());
+}
+
+/** Directory containing the resolved Luau pair (for PATH-based vendors). */
+export function resolvedLuauBinDir() {
+  return luauPairInfo()?.dir || LUAU_BIN_DIR;
 }

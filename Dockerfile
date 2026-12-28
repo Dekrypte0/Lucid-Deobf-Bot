@@ -35,7 +35,7 @@ COPY . .
 RUN node scripts/patch-fengari-luau.mjs
 COPY --from=engine-builder /build/engine/target/release/bypassx-deobf /app/bin/bypassx-deobf
 COPY --from=luraph-vm-builder /build/luraph/src/native/target/release/luraph-deob /app/bin/luraph-deob
-RUN chmod 0755 /app/bin/bypassx-deobf /app/bin/luraph-deob \
+RUN chmod 0755 /app/bin/bypassx-deobf /app/bin/luraph-deob /app/vendor/external/2zvh-luraph/src/bin/linux-x86_64/luau /app/vendor/external/2zvh-luraph/src/bin/linux-x86_64/luau-ast \
     && /app/bin/bypassx-deobf --version \
     && /app/bin/luraph-deob --help >/dev/null \
     && test -f /app/vendor/external/2zvh-luraph/src/runtime/envlog.luau \

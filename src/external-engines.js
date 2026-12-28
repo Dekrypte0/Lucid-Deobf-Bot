@@ -22,6 +22,7 @@ import { fileURLToPath } from 'node:url';
 import { CONFIG, ensureVarDir } from './config.js';
 import { logger } from './logger.js';
 import { spawnHardened } from './security.js';
+import { hasSubstantiveLua } from './validate.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const VENDOR_EXTERNAL = path.join(ROOT, 'vendor', 'external');
@@ -177,6 +178,20 @@ export const EXTERNAL_ENGINES = {
       cwd: dir,
       output: out,
     }),
+    // Pure-Python static fallback (rex-deob vendored deobfhercules): runs
+    // when the CI-built .NET artifact is not prepared. No interpreter is
+    // invoked on the payload — it statically decodes the VM bytecode.
+    fallbackLabel: 'Hercules static decompiler (pure Python, deobfhercules)',
+    fallbackNeeds: ['python'],
+    fallbackPlan: (dir, input, out) => {
+      const py = runtime('python');
+      return {
+        cmd: py,
+        args: [...(py === 'py' ? ['-3'] : []), nodeScript('rex-deob/engines/hercules/deobfhercules.py'), input, out],
+        cwd: dir,
+        output: out,
+      };
+    },
   },
   xhider: {
     upstream: 'nestedexpression/lua-deobfuscators (xhider)',
@@ -234,17 +249,36 @@ export function externalEngineFor(serviceId) {
   return serviceId && EXTERNAL_ENGINES[serviceId] ? EXTERNAL_ENGINES[serviceId] : null;
 }
 
+function needBlock(need) {
+  if (need === 'python' && !runtime('python')) return 'Python 3 not on PATH';
+  if (need === 'java' && !runtime('java')) return 'Java runtime not on PATH (unluac.jar)';
+  if (need === 'luau' && !runtime('luau')) return 'luau interpreter not on PATH';
+  if (need === 'luaProbe' && !runtime('luaProbe')) return 'Lua runtime not on PATH (VM probe)';
+  return null;
+}
+
+/** Why an engine's fallback plan is unavailable (null when ready/no fallback). */
+export function externalFallbackBlockReason(spec) {
+  if (!spec?.fallbackPlan) return 'no fallback engine registered';
+  for (const need of spec.fallbackNeeds || []) {
+    const b = needBlock(need);
+    if (b) return b;
+  }
+  return null;
+}
+
 /** Why an engine is unavailable right now (null when ready). */
 export function externalBlockReason(spec) {
   if (!spec) return 'no upstream engine registered for this family';
   if (spec.dynamic && !CONFIG.externalDynamic) return 'dynamic VM-probe engine disabled (set EXTERNAL_DYNAMIC=1)';
   for (const need of spec.needs || []) {
-    if (need === 'python' && !runtime('python')) return 'Python 3 not on PATH';
-    if (need === 'java' && !runtime('java')) return 'Java runtime not on PATH (unluac.jar)';
-    if (need === 'luau' && !runtime('luau')) return 'luau interpreter not on PATH';
-    if (need === 'luaProbe' && !runtime('luaProbe')) return 'Lua runtime not on PATH (VM probe)';
+    const b = needBlock(need);
+    if (b) return b;
   }
   if (spec.kind === 'dotnet' && !resolveArtifact(spec.artifact)) {
+    // A registered fallback (e.g. pure-Python Hercules) keeps the family
+    // available when the CI-built .NET binary was not prepared.
+    if (!externalFallbackBlockReason(spec)) return null;
     return `prebuilt ${spec.artifact} binary not prepared (run bin/prepare-external-engines.js)`;
   }
   return null;
@@ -277,7 +311,12 @@ export async function runExternal(serviceId, inputPath, {
   const spec = externalEngineFor(serviceId);
   if (!spec) return { ok: false, error: `no external engine for ${serviceId}`, how: 'external' };
   const block = externalBlockReason(spec);
-  if (block) return { ok: false, error: block, how: spec.label, unavailable: true };
+  // Fallback plan (e.g. pure-Python Hercules) when the primary runtime —
+  // typically a CI-built .NET artifact — is not prepared on this host.
+  const primaryMissing = spec.kind === 'dotnet' && !resolveArtifact(spec.artifact);
+  const useFallback = Boolean(primaryMissing && spec.fallbackPlan && !externalFallbackBlockReason(spec));
+  const activeLabel = useFallback ? (spec.fallbackLabel || spec.label) : spec.label;
+  if (block && !useFallback) return { ok: false, error: block, how: activeLabel, unavailable: true };
 
   const runDir = ensureVarDir(`jobs/${Date.now()}-${Math.random().toString(36).slice(2, 8)}-ext`);
   const input = path.join(runDir, 'input.lua');
@@ -285,19 +324,20 @@ export async function runExternal(serviceId, inputPath, {
   const t0 = Date.now();
   try {
     await fsp.copyFile(inputPath, input, fs.constants.COPYFILE_EXCL);
-    const plan = spec.plan(runDir, input, out);
-    if (!plan?.cmd) return { ok: false, error: `runtime missing for ${serviceId}`, how: spec.label, unavailable: true };
+    const plan = useFallback ? spec.fallbackPlan(runDir, input, out) : spec.plan(runDir, input, out);
+    if (!plan?.cmd) return { ok: false, error: `runtime missing for ${serviceId}`, how: activeLabel, unavailable: true };
 
     const r = await spawnHardened(plan.cmd, plan.args, {
       cwd: plan.cwd || runDir,
       timeoutMs,
       maxBuffer: 64 * 1024 * 1024,
       label: `external:${serviceId}`,
+      extraEnv: { PYTHONDONTWRITEBYTECODE: '1' },
     });
-    if (r.killed) return { ok: false, error: `${serviceId} external engine timed out`, how: spec.label };
+    if (r.killed) return { ok: false, error: `${serviceId} external engine timed out`, how: activeLabel };
     if (r.code !== 0) {
       const err = String(r.stderr || r.stdout || '').trim().split('\n').slice(-4).join(' | ').slice(0, 400);
-      return { ok: false, error: `${serviceId} external engine exit ${r.code}: ${err || 'no diagnostic'}`, how: spec.label };
+      return { ok: false, error: `${serviceId} external engine exit ${r.code}: ${err || 'no diagnostic'}`, how: activeLabel };
     }
 
     let output;
@@ -307,11 +347,11 @@ export async function runExternal(serviceId, inputPath, {
       let raw;
       try { raw = await fsp.readFile(plan.output); }
       catch (e) {
-        return { ok: false, error: `${serviceId} external engine wrote no output file: ${String(e.message || e).slice(0, 160)}`, how: spec.label };
+        return { ok: false, error: `${serviceId} external engine wrote no output file: ${String(e.message || e).slice(0, 160)}`, how: activeLabel };
       }
       if (plan.decompile) {
         const java = runtime('java');
-        if (!java) return { ok: false, error: 'Java runtime needed to decompile recovered .luac', how: spec.label, unavailable: true };
+        if (!java) return { ok: false, error: 'Java runtime needed to decompile recovered .luac', how: activeLabel, unavailable: true };
         const dec = await spawnHardened(java, ['-jar', UNLUAC_JAR, '--nodebug', plan.output], {
           cwd: runDir,
           timeoutMs: Math.min(timeoutMs, 60_000),
@@ -319,7 +359,7 @@ export async function runExternal(serviceId, inputPath, {
           label: `external:${serviceId}:unluac`,
         });
         if (dec.code !== 0 || !cleanOutput(dec.stdout).trim()) {
-          return { ok: false, error: `unluac failed on recovered bytecode: ${String(dec.stderr || '').slice(0, 200)}`, how: spec.label };
+          return { ok: false, error: `unluac failed on recovered bytecode: ${String(dec.stderr || '').slice(0, 200)}`, how: activeLabel };
         }
         output = cleanOutput(dec.stdout);
       } else {
@@ -327,16 +367,21 @@ export async function runExternal(serviceId, inputPath, {
       }
     }
 
-    if (!output.trim()) return { ok: false, error: `${serviceId} external engine produced empty output`, how: spec.label };
+    if (!output.trim()) return { ok: false, error: `${serviceId} external engine produced empty output`, how: activeLabel };
+    // Reject comment-only placeholders (e.g. LuaObfuscator's "-- empty chunk")
+    // so they fall through to the next lane instead of being delivered as source.
+    if (!hasSubstantiveLua(output)) {
+      return { ok: false, error: `${serviceId} external engine produced only comment/placeholder output`, how: activeLabel };
+    }
     const inText = cleanOutput((await fsp.readFile(inputPath)).toString('utf8'));
     if (output.trim() === inText.trim()) {
-      return { ok: false, error: `${serviceId} external engine returned input unchanged`, how: spec.label };
+      return { ok: false, error: `${serviceId} external engine returned input unchanged`, how: activeLabel };
     }
-    if (output.length > maxOutBytes) return { ok: false, error: `output ${output.length}B exceeds budget`, how: spec.label };
+    if (output.length > maxOutBytes) return { ok: false, error: `output ${output.length}B exceeds budget`, how: activeLabel };
     logger.info({ serviceId, ms: Date.now() - t0, out: output.length, upstream: spec.upstream }, 'external: hit');
-    return { ok: true, output, how: spec.label, meta: { upstream: spec.upstream, engine: serviceId } };
+    return { ok: true, output, how: activeLabel, meta: { upstream: spec.upstream, engine: serviceId } };
   } catch (e) {
-    return { ok: false, error: String(e?.message || e).slice(0, 300), how: spec.label };
+    return { ok: false, error: String(e?.message || e).slice(0, 300), how: activeLabel };
   } finally {
     await fsp.rm(runDir, { recursive: true, force: true }).catch(() => {});
   }

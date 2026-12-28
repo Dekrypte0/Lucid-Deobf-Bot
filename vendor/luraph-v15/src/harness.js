@@ -14,33 +14,44 @@ const HEARTBEAT = 2;
 const STALL = 600;
 
 let _luauExe = null;
+function platformDir() {
+  const arch = process.arch === 'arm64' ? 'aarch64' : process.arch === 'x64' ? 'x86_64' : process.arch;
+  const osName = process.platform === 'win32' ? 'windows' : process.platform === 'darwin' ? 'macos' : process.platform;
+  return `${osName}-${arch}`;
+}
+
+function resolveTool(name) {
+  const exe = process.platform === 'win32' ? `${name}.exe` : name;
+  const override = name === 'luau' ? process.env.LUAU_BIN : process.env.LUAU_AST_BIN;
+  const candidates = [
+    override,
+    process.env.LUAU_BIN ? path.join(process.env.LUAU_BIN, exe) : null,
+    path.join(BIN, exe),
+    path.join(HERE, '..', '..', 'external', '2zvh-luraph', 'src', 'bin', platformDir(), exe),
+  ].filter(Boolean);
+  const pathEnv = process.env.PATH || '';
+  for (const d of pathEnv.split(path.delimiter)) candidates.push(path.join(d, exe));
+  for (const p of candidates) {
+    try { if (fs.statSync(p).isFile()) return p; } catch { /* next */ }
+  }
+  return null;
+}
+
 function findLuau() {
   if (_luauExe) return _luauExe;
-  const exe = process.platform === 'win32' ? 'luau.exe' : 'luau';
-  const local = path.join(BIN, exe);
-  if (fs.existsSync(local)) { _luauExe = local; return local; }
-  const pathEnv = process.env.PATH || '';
-  for (const d of pathEnv.split(path.delimiter)) {
-    const p = path.join(d, exe);
-    if (fs.existsSync(p)) { _luauExe = p; return p; }
+  const found = resolveTool('luau');
+  if (!found) {
+    // Offline guarantee: never download runtimes during deobfuscation.
+    throw new Error('luau not found offline (checked LUAU_BIN, ' + BIN + ', 2zvh platform bin and PATH)');
   }
-  if (process.platform !== 'win32') {
-    throw new Error('luau not found: build it with build_luau.py or put it in ' + BIN);
-  }
-  process.stderr.write('[*] downloading Luau runtime...\n');
-  process.stderr.write('[!] stock Luau lacks Vector3 members: build the patched runtime with build_luau.py\n');
-  fs.mkdirSync(BIN, { recursive: true });
-  const zipPath = path.join(BIN, 'luau.zip');
-  _downloadSync(LUAU_URL, zipPath);
-  _extractZip(zipPath, BIN, ['luau.exe', 'luau-ast.exe']);
-  fs.unlinkSync(zipPath);
-  _luauExe = local;
-  return local;
+  _luauExe = found;
+  return found;
 }
 
 function luauAst() {
-  const exe = process.platform === 'win32' ? 'luau-ast.exe' : 'luau-ast';
-  return path.join(BIN, exe);
+  const found = resolveTool('luau-ast');
+  if (!found) throw new Error('luau-ast not found offline');
+  return found;
 }
 
 function _downloadSync(url, dest) {

@@ -1,6 +1,7 @@
 import http.server
 import json
 import os
+import platform
 import queue
 import re
 import secrets
@@ -38,40 +39,49 @@ def _ensure_exec(p):
             pass
     return p
 
+def _vendor_platform_bin(name):
+    """Platform-matched Luau build from the vendored 2zvh tree, if present."""
+    machine = platform.machine().lower()
+    arch = "aarch64" if machine in ("arm64", "aarch64") else "x86_64" if machine in ("amd64", "x86_64") else machine
+    os_name = "windows" if os.name == "nt" else "macos" if sys.platform == "darwin" else "linux"
+    d = HERE
+    for _ in range(8):
+        if os.path.basename(d) == "vendor":
+            return os.path.join(d, "external", "2zvh-luraph", "src", "bin", f"{os_name}-{arch}", name)
+        parent = os.path.dirname(d)
+        if parent == d:
+            break
+        d = parent
+    return None
+
 def find_luau():
     exe = "luau.exe" if os.name == "nt" else "luau"
     vector_exe = os.path.join(BIN, "pes-vector.exe" if os.name == "nt" else "pes-vector")
     if os.path.exists(vector_exe):
         return _ensure_exec(vector_exe)
-    local = os.path.join(BIN, exe)
-    if os.path.exists(local):
-        return _ensure_exec(local)
+    override = os.environ.get("LUAU_BIN")
+    candidates = [override, os.path.join(BIN, exe), _vendor_platform_bin(exe)]
     for d in os.environ.get("PATH", "").split(os.pathsep):
-        p = os.path.join(d, exe)
-        if os.path.exists(p):
+        candidates.append(os.path.join(d, exe))
+    for p in candidates:
+        if p and os.path.isfile(p):
             return _ensure_exec(p)
-    if os.name != "nt":
-        sys.exit("luau not found: build it with `python build_luau.py` (needs git, cmake, a C++ "
-                 "compiler) or put one in " + BIN)
-    print("[*] downloading Luau runtime...", file=sys.stderr)
-    print("[!] stock Luau lacks the Vector3 members (v:Dot, v.Magnitude, ...): build the patched "
-          "runtime with `python build_luau.py`", file=sys.stderr)
-    os.makedirs(BIN, exist_ok=True)
-    zpath = os.path.join(BIN, "luau.zip")
-    urllib.request.urlretrieve(LUAU_URL, zpath)
-    with zipfile.ZipFile(zpath) as z:
-        for name in ("luau.exe", "luau-ast.exe"):
-            z.extract(name, BIN)
-    os.remove(zpath)
-    return local
-
+    sys.exit("luau not found offline. Checked " + BIN + ", LUAU_BIN, PATH and the vendored "
+             "2zvh platform bin. Provision the patched Luau binaries first.")
 def luau_ast():
     """Path of luau-ast (prints a file's AST as JSON; decode it as latin-1)."""
     branded = os.path.join(BIN, "pes-parser.exe" if os.name == "nt" else "pes-parser")
     if os.path.exists(branded):
         return _ensure_exec(branded)
-    return _ensure_exec(os.path.join(BIN, "luau-ast.exe" if os.name == "nt" else "luau-ast"))
-
+    name = "luau-ast.exe" if os.name == "nt" else "luau-ast"
+    override = os.environ.get("LUAU_AST_BIN")
+    candidates = [override, os.path.join(BIN, name), _vendor_platform_bin(name)]
+    for d in os.environ.get("PATH", "").split(os.pathsep):
+        candidates.append(os.path.join(d, name))
+    for p in candidates:
+        if p and os.path.isfile(p):
+            return _ensure_exec(p)
+    return _ensure_exec(os.path.join(BIN, name))
 AST_TIMEOUT = 120  # seconds; 1.7 MB scripts parse in seconds, this only guards a hung binary
 
 def run_luau_ast(path):

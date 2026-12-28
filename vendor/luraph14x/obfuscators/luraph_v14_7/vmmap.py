@@ -6,6 +6,8 @@ Usage: python obfuscators/luraph_v14_7/vmmap.py <protected.luau> [dispatch_index
 """
 import json
 import os
+import shutil
+import platform
 import subprocess
 import sys
 
@@ -14,18 +16,32 @@ ROOT = os.path.dirname(os.path.dirname(HERE))     # luraph-v14.7-engine/
 
 
 def luau_ast_executable():
-    """Resolve the AST parser from this engine or the shared v15 runtime.
-
-    Some hosts start the bot with `node index.js` instead of `npm start`,
-    which skips scripts/setup-engines.js and leaves this engine's copied
-    binaries absent. Resolve the committed shared binary as a safe fallback.
-    """
+    """Resolve the AST parser from env override, this engine, the shared v15
+    runtime, the vendored platform-matched 2zvh build, or PATH."""
     name = "luau-ast.exe" if os.name == "nt" else "luau-ast"
-    candidates = [
+    candidates = [os.environ.get("LUAU_AST_BIN")]
+    candidates += [
         os.path.join(ROOT, "bin", name),
         os.path.join(os.path.dirname(ROOT), "luraph-v15-engine", "bin", name),
     ]
+    d = ROOT
+    for _ in range(8):
+        if os.path.basename(d) == "vendor":
+            machine = platform.machine().lower()
+            arch = "aarch64" if machine in ("arm64", "aarch64") else "x86_64" if machine in ("amd64", "x86_64") else machine
+            os_name = "windows" if os.name == "nt" else "macos" if sys.platform == "darwin" else "linux"
+            candidates.append(os.path.join(d, "external", "2zvh-luraph", "src", "bin", f"{os_name}-{arch}", name))
+            break
+        parent = os.path.dirname(d)
+        if parent == d:
+            break
+        d = parent
+    path_candidate = shutil.which(name)
+    if path_candidate:
+        candidates.append(path_candidate)
     for candidate in candidates:
+        if not candidate:
+            continue
         if os.path.isfile(candidate):
             if os.name != "nt" and not os.access(candidate, os.X_OK):
                 try:
@@ -35,11 +51,9 @@ def luau_ast_executable():
             if os.name == "nt" or os.access(candidate, os.X_OK):
                 return candidate
     raise FileNotFoundError(
-        "Luau AST executable not found. Checked: " + ", ".join(candidates) +
-        ". Run npm start to provision the shared Luau binaries."
+        "Luau AST executable not found. Checked: " + ", ".join(c for c in candidates if c) +
+        ". Provision the patched Luau binaries first."
     )
-
-
 _AST_CACHE = {}
 _AST_CACHE_MAX = 8
 

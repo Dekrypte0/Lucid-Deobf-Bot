@@ -1,0 +1,8 @@
+{
+  "name": "pes-151-vendored",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Vendored Luraph v15.2 devirtualizer (see README.md). CommonJS scope so the bot's ESM root package.json does not break its require()-based entry points.",
+  "type": "commonjs",
+  "main": "pesfuscator.js"
+}

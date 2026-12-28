@@ -5,8 +5,10 @@
  * Deobfuscator-Luraph-V15) through the bot's own hardened runner:
  *   • availability probe
  *   • full-source recovery on a real closure-maker-layout v15 sample
- *     (170 KB obfuscated → `print("hello")`)
- *   • clean miss on our hybrid CPS-loader v15.1 fixture (falls through fast)
+ *     (170 KB obfuscated → `print("hello")`) through the CFG+SSA lift
+ *   • hybrid v15.1 layouts have no closure makers: the lift is unavailable and
+ *     the behaviour-trace fallback is returned, labelled partial when the
+ *     emulator run aborts (never advertised as a devirtualization)
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -40,18 +42,18 @@ test('runExtDeobf: closure-maker v15 sample → full source', async () => {
   fs.writeFileSync(path.join(root, 'var', 'test-ext-output.lua'), r.code);
 }, 200_000);
 
-test('runExtDeobf: hybrid CPS-loader v15.1 fixture → source via trace recovery', async () => {
+test('runExtDeobf: hybrid v15.1 fixture → verified payload source (devirt or trace)', async () => {
   if (!fs.existsSync(hybrid)) this.skip();
   const { runExtDeobf } = await import(pathToFileURL(path.join(root, 'src', 'luraph15-ext.js')).href);
   const text = fs.readFileSync(hybrid, 'utf8');
   const t0 = Date.now();
   const r = await runExtDeobf(text, { timeoutMs: 60_000, version: 'v15.1' });
   const secs = (Date.now() - t0) / 1000;
-  // the CPS-loader layout has no liftable closure makers (devirt phase misses
-  // fast), but the behaviour-trace phase records the payload's executed
-  // statements and re-emits them as real source — the sample's true payload.
-  assert.ok(r, 'trace phase should recover the executed payload statements');
-  assert.equal(r.phase, 'trace');
+  // With a runnable Luau runtime (2zvh build on this host) the vendored
+  // engine's CFG+SSA lift recovers the payload directly; the behaviour-trace
+  // phase remains the fallback when the lift cannot read a layout.
+  assert.ok(r, 'engine should recover the payload source');
+  assert.ok(r.phase === 'devirt' || r.phase === 'trace', `unexpected phase: ${r.phase}`);
   assert.equal(r.verification.status, 'verified');
   assert.match(r.code, /Instance\.new\("Folder"\)/, `output missing recovered payload: ${r.code.slice(0, 200)}`);
   assert.match(r.code, /ScreenGui/);
@@ -83,7 +85,7 @@ test('full bot pipeline: unsupported v15 layout attempts jailed recovery then st
   assert.ok(result.stages.some((s) => s.name === 'static-peel:hit'), 'a fallback artifact must still be sent when dynamic recovery misses');
 }, 30_000);
 
-test('linked terrorlua cf96 sample: fast trace output is explicitly marked partial when execution aborts', async () => {
+test('linked terrorlua cf96 sample: verified payload source, trace-abort still labelled partial', async () => {
   if (!fs.existsSync(linkedSample)) this.skip();
   const { deobfuscate } = await import(pathToFileURL(path.join(root, 'src', 'pipeline.js')).href);
   const buffer = fs.readFileSync(linkedSample);
@@ -96,10 +98,57 @@ test('linked terrorlua cf96 sample: fast trace output is explicitly marked parti
   assert.match(result.code, /Instance\.new\("Folder"\)/);
   assert.match(result.code, /ScreenGui/);
   assert.match(result.code, /Path2D/);
-  assert.match(result.how || '', /partial behaviour trace/i);
-  assert.match(result.partialNote || '', /Run status: aborted/i,
-    'an emulator-aborted trace must be identified as partial, never advertised as full source');
+  if (/partial behaviour trace/i.test(result.how || '')) {
+    assert.match(result.partialNote || '', /Run status: aborted/i,
+      'an emulator-aborted trace must be identified as partial, never advertised as full source');
+  } else {
+    assert.match(result.how || '', /devirtuali[sz]ation/i, 'devirt hit must say so');
+    assert.match(result.partialNote || '', /devirtualization/i, 'devirt caveat must be recorded');
+  }
 }, 60_000);
+
+test('ext lane labels a trace fallback honestly, never as a CFG+SSA devirtualization', async () => {
+  if (!fs.existsSync(hybrid) || !fs.existsSync(sample)) this.skip();
+  const { runExtDeobf } = await import(pathToFileURL(path.join(root, 'src', 'luraph15-ext.js')).href);
+  const r = await runExtDeobf(fs.readFileSync(hybrid, 'utf8'), { timeoutMs: 60_000, version: 'v15.1' });
+  assert.ok(r, 'hybrid fixture should yield a verified result or trace');
+  if (r.phase === 'trace') {
+    assert.equal(r.complete, /^finished\b/i.test(r.runStatus || ''), 'trace completeness must follow the emulator run status');
+    if (!r.complete) {
+      assert.match(r.how, /PARTIAL/, 'an aborted trace must be marked PARTIAL in its how');
+      assert.ok(!/CFG\+SSA lift/.test(r.how), 'a trace must not be described as a CFG+SSA lift');
+    }
+  } else {
+    assert.equal(r.phase, 'devirt');
+    assert.match(r.how, /CFG\+SSA lift/);
+  }
+  // The closure-maker sample is a real lift: tiny ground-truth output and a
+  // reported function/unlifted count from the devirt diagnostics.
+  const dev = await runExtDeobf(fs.readFileSync(sample, 'utf8'), { timeoutMs: 90_000, version: 'v15' });
+  assert.ok(dev, 'closure-maker sample must lift');
+  assert.equal(dev.phase, 'devirt');
+  assert.equal(dev.complete, true);
+  assert.match(dev.code, /print\("hello"\)/);
+  assert.ok(dev.functions >= 1, `expected lifted function count, got ${dev.functions}`);
+  assert.equal(typeof dev.unlifted, 'number', 'expected unlifted-block count from diagnostics');
+}, 180_000);
+
+test('comment-only devirtualizer diagnostics are rejected, not delivered as a hit', async () => {
+  // A v15.2 build whose emulator errored produced a 337-byte block of
+  // comment-only stack frames from the vendored engine's devirt path. It
+  // passed syntax verification and was advertised as a CFG+SSA lift before
+  // hasSubstantiveLua() gated the ext lane; the lane must now fall through.
+  const { hasSubstantiveLua } = await import(pathToFileURL(path.join(root, 'src', 'validate.js')).href);
+  const diagnostic = [
+    '  --   Script:3 function mT',
+    '    --   Script:3',
+    '    --   C:<host>/AppData/Local/Temp/deobf_node_ttV6JD/input.deobf.luau.harness.luau:5482',
+    '    --',
+  ].join('\n') + '\n\n';
+  assert.equal(hasSubstantiveLua(diagnostic), false, 'comment-only diagnostics must not count as recovered source');
+  const extSrc = fs.readFileSync(path.join(root, 'src', 'luraph15-ext.js'), 'utf8');
+  assert.match(extSrc, /hasSubstantiveLua\(code\)/, 'ext devirt path must gate on hasSubstantiveLua');
+}, 10_000);
 
 test('opaque Lua VM heuristic: large numeric dispatcher candidate is selected, ordinary code is not', async () => {
   const { isOpaqueLuaVmCandidate } = await import(pathToFileURL(path.join(root, 'src', 'pipeline.js')).href);

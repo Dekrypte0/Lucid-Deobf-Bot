@@ -11,6 +11,7 @@ Its stdout holds the rendered trace between \\0ENVLOG-BEGIN and
 """
 import http.server
 import os
+import platform
 import queue
 import re
 import subprocess
@@ -25,14 +26,36 @@ BIN = os.path.join(HERE, "bin")
 LUAU_URL = "https://github.com/luau-lang/luau/releases/latest/download/luau-windows.zip"
 
 
+def _vendor_platform_bin(name):
+    """Platform-matched Luau build from the vendored 2zvh tree, if present."""
+    machine = platform.machine().lower()
+    arch = "aarch64" if machine in ("arm64", "aarch64") else "x86_64" if machine in ("amd64", "x86_64") else machine
+    os_name = "windows" if os.name == "nt" else "macos" if sys.platform == "darwin" else "linux"
+    d = HERE
+    for _ in range(8):
+        if os.path.basename(d) == "vendor":
+            return os.path.join(d, "external", "2zvh-luraph", "src", "bin", f"{os_name}-{arch}", name)
+        parent = os.path.dirname(d)
+        if parent == d:
+            break
+        d = parent
+    return None
+
+
 def _runtime_candidates(name):
-    """Yield this engine's binary and the shared v15 engine's copy."""
+    """Yield this engine's binary, the shared v15 engine's copy and the 2zvh build."""
     yield os.path.join(BIN, name)
     shared_bin = os.path.join(os.path.dirname(HERE), "luraph-v15-engine", "bin")
     yield os.path.join(shared_bin, name)
+    platform_bin = _vendor_platform_bin(name)
+    if platform_bin:
+        yield platform_bin
 
 
 def _find_runtime_binary(name):
+    override = os.environ.get("LUAU_BIN" if name.lower().startswith("luau.") or name == "luau" else "LUAU_AST_BIN")
+    if override and os.path.isfile(override):
+        return override
     for candidate in _runtime_candidates(name):
         if os.path.isfile(candidate):
             if os.name != "nt" and not os.access(candidate, os.X_OK):
@@ -54,21 +77,9 @@ def find_luau():
     found = _find_runtime_binary(exe)
     if found:
         return found
-    if os.name != "nt":
-        checked = ", ".join(_runtime_candidates(exe))
-        sys.exit("luau runtime not found. Checked " + checked +
-                 " and PATH. Run npm start to provision shared Luau binaries.")
-    print("[*] downloading Luau runtime...", file=sys.stderr)
-    print("[!] stock Luau lacks the Vector3 members (v:Dot, v.Magnitude, ...): build the patched "
-          "runtime with `python deobf/build_luau.py`", file=sys.stderr)
-    os.makedirs(BIN, exist_ok=True)
-    zpath = os.path.join(BIN, "luau.zip")
-    urllib.request.urlretrieve(LUAU_URL, zpath)
-    with zipfile.ZipFile(zpath) as z:
-        for name in ("luau.exe", "luau-ast.exe"):
-            z.extract(name, BIN)
-    os.remove(zpath)
-    return os.path.join(BIN, exe)
+    checked = ", ".join(_runtime_candidates(exe))
+    sys.exit("luau runtime not found offline. Checked " + checked +
+             ", LUAU_BIN, and PATH. Provision the patched Luau binaries first.")
 
 
 def luau_ast():

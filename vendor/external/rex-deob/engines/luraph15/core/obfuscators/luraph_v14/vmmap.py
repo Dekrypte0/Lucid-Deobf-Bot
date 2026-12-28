@@ -12,6 +12,41 @@ import os
 import subprocess
 import sys
 
+
+def _lucid_luau_ast_exe():
+    """Resolve luau-ast offline: LUAU_AST_BIN, repo/runtime bins, the vendored
+    platform-matched 2zvh build, or PATH. No download fallback."""
+    import platform as _platform
+    import shutil as _shutil
+    _name = "luau-ast.exe" if os.name == "nt" else "luau-ast"
+    _cands = [os.environ.get("LUAU_AST_BIN")]
+    _d = os.path.dirname(os.path.abspath(__file__))
+    for _ in range(12):
+        _cands += [
+            os.path.join(_d, "bin", _name),
+            os.path.join(_d, "vendor", "bin", _name),
+            os.path.join(_d, "vendor", "luraph-v15", "bin", _name),
+            os.path.join(_d, "vendor", "luraph14x", "bin", _name),
+            os.path.join(_d, "..", "bin", _name),
+        ]
+        if os.path.basename(_d) == "vendor":
+            _m = _platform.machine().lower()
+            _arch = "aarch64" if _m in ("arm64", "aarch64") else "x86_64" if _m in ("amd64", "x86_64") else _m
+            _os = "windows" if os.name == "nt" else "macos" if sys.platform == "darwin" else "linux"
+            _cands.append(os.path.join(_d, "external", "2zvh-luraph", "src", "bin", f"{_os}-{_arch}", _name))
+            break
+        _p = os.path.dirname(_d)
+        if _p == _d:
+            break
+        _d = _p
+    _w = _shutil.which(_name)
+    if _w:
+        _cands.append(_w)
+    for _c in _cands:
+        if _c and os.path.isfile(_c) and (os.name == "nt" or os.access(_c, os.X_OK)):
+            return _c
+    raise FileNotFoundError("luau-ast not found offline (checked LUAU_AST_BIN, repo bins, vendored 2zvh bin, PATH)")
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 BIN_DIR = os.path.join(ROOT, "..", "bin") if os.path.exists(os.path.join(ROOT, "..", "bin")) else os.path.join(ROOT, "bin")
@@ -49,7 +84,7 @@ def _normalize(n):
 
 
 def load_ast(path):
-    exe = os.path.join(BIN_DIR, "luau-ast.exe" if os.name == "nt" else "luau-ast")
+    exe = _lucid_luau_ast_exe()
     r = subprocess.run([exe, path], capture_output=True)
     errs = r.stderr.decode("latin-1").strip().splitlines()
     if r.returncode != 0 or (errs and errs[0].startswith("Parse errors")):

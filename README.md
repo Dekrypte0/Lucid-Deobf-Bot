@@ -9,7 +9,7 @@ Powered by the repo-owned BypassX Rust engine (`engine/`, v0.1.0 static Lua/Luau
 ## Highlights
 
 - **Components V2 UI** — every reply is a modern Discord Components V2 card (accent-colored container, sections, separators, link buttons, inline file cards).
-- **Auto-detect with confidence %** — weighted byte-signature detection across 27 services; the bot tells you *what* obfuscated the file and *how sure* it is (e.g. `Luraph v15.1 — 99%`).
+- **Auto-detect with confidence %** — weighted byte-signature detection across 27 services; the bot tells you *what* obfuscated the file and *how sure* it is (e.g. `Luraph v15.2 — 96%`).
 - **Pure code output with one brand line** — every delivery opens with exactly one header line — `-- This File Was Deobfuscated By Lucid Deobf. discord - https://dsc.gg/luciddeobf` — followed by the deobfuscated code and nothing else. The code itself is forced through a final readable-only gate (re-indent, verify-gated) before it ships.
 - **Multi-stage recovery** — targeted family peel → generic auto pipeline (packer chains included) → full 14-family Lua sweep. Fallbacks are automatic and reported in the reply embed.
 - **Prefix + slash commands** — `.deobf` and `/deobf` both work everywhere.
@@ -25,12 +25,12 @@ Powered by the repo-owned BypassX Rust engine (`engine/`, v0.1.0 static Lua/Luau
 
 | Service | Versions | Notes |
 | --- | --- | --- |
-| **Luraph** | v11 → **v15.1** (latest) | wire-toolkit: quoted-carrier, BE ascii85, per-build constant-pool decryption; v15 odSQ path; **v1.6: v15.x payload-structure parse + per-build key-carrier capture + jailed-VM pool replay** |
+| **Luraph** | v11 → **v15.2** (latest) | wire-toolkit: quoted-carrier, BE ascii85, per-build constant-pool decryption; v15 odSQ path; **v1.6: v15.x payload-structure parse + per-build key-carrier capture + jailed-VM pool replay**; v15.2 gets the vendored `pes-151` CFG+SSA devirtualizer first (native Rust lifter → pes → ext → jailed VM), with trace-only results delivered as honestly-labelled partials; the v15 CFG+SSA lifter resolves its `luau-ast` offline from the vendored 2zvh build, and when a layout has no closure makers its behaviour-trace fallback is labelled partial if the emulator run aborts; v14.6–v14.9 run through the vendored hybrid CFG+trace CLI (empty traces/placeholders are rejected so lanes fall through) |
 | **MoonSec** | V1 / V2 / V3 | static-key builds fully; V2 also runs the vendored `neosnappp/moonsec-v2-deobfuscator` Python engine (`.ms2`); **v1.6: the V2/V3 escrow dispatcher now runs end-to-end inside the jailed VM** (Luau shim: compound assigns + if-expressions, `math.ldexp`/`frexp`, full Luau bit32, exploit-probe globals read nil) — the newest anti-dump builds still poison their pool |
-| **IronBrew** | 1 (Aztup Brew) & 2 | IronBrew2 = full devirt |
+| **IronBrew** | 1 (Aztup Brew) & 2 | IronBrew2 = full devirt; IronBrew3 (v0.235 / v0.248) is detected and gets engine sweep + jailed harvest + static peel (no working vendored IR parser — rex `ib3` misses real corpus builds, so it is not wired) |
 | **Prometheus** | latest, incl. **VMify** | AST + VM pipeline + vendored `nestedexpression/Prometheus-Deobfuscator` (`.prom`) |
-| **Hercules** | V2.x (latest) | full devirt + vendored .NET 8 Hercules engine (`.hcs`) |
-| **PSU** | 4.x | vendored `nestedexpression/PSU-Deobfuscator` static devirtualizer + unluac 5.1 (`.psu`; needs Java) |
+| **Hercules** | V2.x (latest) | full devirt + vendored .NET 8 Hercules engine (`.hcs`); falls back to the pure-Python `deobfhercules` static decompiler when the .NET artifact is not prepared |
+| **PSU** | 4.x / 5.x | vendored `nestedexpression/PSU-Deobfuscator` static devirtualizer + unluac 5.1 (`.psu`; needs Java); 4.x/5.x banners both detected |
 | **obfuscator.io** | v4.x latest | webcrack + vendored static JS deobfuscator (`.obfio`) |
 | **pyArmor** | v6 / v7 / v8 / **v9-pro** | not supported by the bundled 0.1.0 engine (no pyarmor/py decompile); point `ENGINE_URL` at a 0.12.0 engine build to restore this row |
 | **UPX** | 3.x–5.x | packer chains via engine auto; unpacked binary returns as a Discord attachment |
@@ -46,7 +46,7 @@ Powered by the repo-owned BypassX Rust engine (`engine/`, v0.1.0 static Lua/Luau
 | **GoofyScator** | current (polymorphic VM) | vendored V10 devirtualizer (opt-in `EXTERNAL_DYNAMIC=1` + Lua runtime) + jailed harvest with executor-mock env |
 | **Ironveil** | V1 (vendored static engine, v2.24.0) / latest | V1 builds fully recovered by the vendored `nestedexpression/IronveilV1` engine (`.iv`); newer builds detected + harvested |
 | **25ms** | branded builds | detected; routes into VM peelers |
-| **Clyde** (v2.24.0 static VM inverter), **Prostone** (v2.24.0 vendored AST+VM pipeline), **LuaObfuscator.com** (v2.24.0 reconstruction + 6-Pack static engine, `.lo`) | latest | dedicated commands / ported lifters — auto route + fallback |
+| **Clyde** (v2.24.0 static VM inverter), **Prostone** (v2.24.0 vendored AST+VM pipeline), **LuaObfuscator.com** (v2.24.0 reconstruction + 6-Pack static engine, `.lo`; VM-mode prelude without banner also detected), **LPS** (Prometheus-lineage, payload marker detection) | latest | dedicated commands / ported lifters — auto route + fallback |
 
 *The bot never pretends: if a build keeps its keys at runtime, you get a clear explanation, not fake output.*
 
@@ -300,7 +300,7 @@ Render free services sleep after 15 idle minutes — three layers prevent that:
 
 ## How detection works
 
-Every service carries weighted byte-level indicators (version headers, VM macros, runtime markers, identifier floods, binary magics) scanned over the first 256 KB + last 64 KB. Scores blend absolute evidence strength with the gap to the runner-up, so a version-header hit reads 90–99% while a lone heuristic stays 35–60%. Version strings are extracted straight from headers (`Luraph Obfuscator v15.1`, `MoonVeil 2.0.26`, `77fuscator 0.6.1`, …). Calibrated against the public [terrorlua/obfuscator-samples](https://github.com/terrorlua/obfuscator-samples) corpus (Luraph v1→v15.1, MoonVeil, 77fuscator, MoonSec, IronBrew 1/2/3, PSU, Boronide, Hercules, Prometheus, SynapseXen, wYnFuscate).
+Every service carries weighted byte-level indicators (version headers, VM macros, runtime markers, identifier floods, binary magics) scanned over the first 256 KB + last 64 KB. Scores blend absolute evidence strength with the gap to the runner-up, so a version-header hit reads 90–99% while a lone heuristic stays 35–60%. Version strings are extracted straight from headers (`Luraph Obfuscator v15.1`, `MoonVeil 2.0.26`, `77fuscator 0.6.1`, …). Calibrated against the public [terrorlua/obfuscator-samples](https://github.com/terrorlua/obfuscator-samples) corpus (Luraph v1→v15.2, MoonVeil, 77fuscator, MoonSec, IronBrew 1/2/3, PSU 4.x/5.x, Boronide, Hercules, Prometheus, LPS, SynapseXen, wYnFuscate, LuaObfuscator.com including VM prelude).
 
 ## Architecture
 
@@ -360,7 +360,7 @@ Built standing on excellent open-source work:
 - [neosnappp/moonsec-v2-deobfuscator](https://github.com/neosnappp/moonsec-v2-deobfuscator), [nestedexpression/Prometheus-Deobfuscator](https://github.com/nestedexpression/Prometheus-Deobfuscator), [nestedexpression/IronveilV1](https://github.com/nestedexpression/IronveilV1), [nestedexpression/lua-deobfuscators](https://github.com/nestedexpression/lua-deobfuscators), [nestedexpression/PSU-Deobfuscator](https://github.com/nestedexpression/PSU-Deobfuscator), [Bytecoded1337/77fuscatorDeobfuscator](https://github.com/Bytecoded1337/77fuscatorDeobfuscator), [prostone4/Moonveil-1.4.5-Deobfuscator](https://github.com/prostone4/Moonveil-1.4.5-Deobfuscator) — vendored upstream engines (v2.26.0)
 - [upx/upx](https://github.com/upx/upx), [Pastefy](https://pastefy.app)
 
-**What this bot adds over the OSS bots:** 27-service detection with confidence %, Luraph v11–v15.1 wire decryption, a jailed-VM dynamic constant harvester for escrow builds, pure-output policy, honest walls, Components V2 UX, dual prefix/slash commands, 24/7 free-tier keep-alive, and hardened sandboxing. The bundled Rust engine is the repo-owned 0.1.0 static Lua/Luau rewriter via a CLI adapter; most VM/Python/packer recovery comes from the vendored upstream engines and ported lifters.
+**What this bot adds over the OSS bots:** 27-service detection with confidence %, Luraph v11–v15.2 recovery (wire decryption + native Rust lifter + pes-151 devirtualizer), a jailed-VM dynamic constant harvester for escrow builds, pure-output policy, honest walls/partial labelling, Components V2 UX, dual prefix/slash commands, 24/7 free-tier keep-alive, and hardened sandboxing. The bundled Rust engine is the repo-owned 0.1.0 static Lua/Luau rewriter via a CLI adapter; most VM/Python/packer recovery comes from the vendored upstream engines and ported lifters.
 
 ## License
 
