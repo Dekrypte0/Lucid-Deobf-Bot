@@ -296,6 +296,14 @@ export const SERVICES = [
       { re: /\bwYnFuscate\b|\bwynfuscate\b/i, weight: 55, label: 'wYnFuscate markers' },
     ],
   },
+  {
+    id: 'luaguard', name: 'LuaGuard', lang: 'lua', tier: TIER.PARTIAL, engineFamily: null,
+    versions: 'Lua Guard protected builds (best-effort jailed harvest + static peel)',
+    indicators: [
+      { re: /\bLua\s*Guard\b/i, weight: 55, label: 'Lua Guard marker' },
+      { re: /\bluaguard\b/i, weight: 50, label: 'luaguard token' },
+    ],
+  },
   // Forced-routing-only families: dedicated commands (.clyde / .luast) pin the
   // pipeline onto them, but no verified public byte signature exists yet — so
   // they carry ZERO indicators and can never win auto-detection (no false

@@ -125,6 +125,24 @@ export const SERVICE_COMMANDS = [
     serviceId: 'xhider',
   },
   {
+    cmd: 'wyn', name: 'wYnFuscate',
+    blurb: 'Deobfuscate Any wYnFuscate File/URL',
+    slash: 'Deobfuscate Any wYnFuscate File/URL',
+    serviceId: 'wynfuscate',
+  },
+  {
+    cmd: 'luarmor', name: 'LuArmor',
+    blurb: 'Deobfuscate Any LuArmor Loader File/URL',
+    slash: 'Deobfuscate Any LuArmor Loader File/URL',
+    serviceId: 'luarmor',
+  },
+  {
+    cmd: 'guard', name: 'LuaGuard',
+    blurb: 'Deobfuscate Any Lua Guard File/URL',
+    slash: 'Deobfuscate Any Lua Guard File/URL',
+    serviceId: 'luaguard',
+  },
+  {
     cmd: 'obfio', name: 'obfuscator.io',
     blurb: 'obfuscator.io static deobfuscator (JS)',
     slash: 'Deobfuscate obfuscator.io JavaScript files or URLs',

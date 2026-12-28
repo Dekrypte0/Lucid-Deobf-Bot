@@ -210,7 +210,7 @@ async function runLegacy(args, { inputDir, outDir, workDir }) {
  * Stage A — targeted Lua peel for a known engine family.
  * Returns { ok, files, exitCode, stderr }.
  */
-export async function luaPeel(inputPath, family) {
+export async function luaPeel(inputPath, family, { timeoutMs } = {}) {
   await probe();
   return withSlot(async () => {
     const dirs = freshDirs();
@@ -219,7 +219,7 @@ export async function luaPeel(inputPath, family) {
       '--i-have-authorization', '--force', '--json', '--quiet', '--progress', 'never'];
     const r = state.legacy
       ? await runLegacy(args, dirs)
-      : await runEngine(args, { ...dirs, label: `lua peel ${family}` });
+      : await runEngine(args, { ...dirs, label: `lua peel ${family}`, timeoutMs: timeoutMs ?? CONFIG.engineTimeoutMs });
     let files = [];
     try {
       const st = await fsp.stat(outFile).catch(() => null);
@@ -237,7 +237,7 @@ export async function luaPeel(inputPath, family) {
  * Stage B — generic auto pipeline (handles Lua VMs, JS, Python, UPX/packers,
  * PyInstaller, and protector chains stacked on top).
  */
-export async function autoRun(inputPath, { maxDepth = 6 } = {}) {
+export async function autoRun(inputPath, { maxDepth = 6, timeoutMs } = {}) {
   await probe();
   return withSlot(async () => {
     const dirs = freshDirs();
@@ -246,7 +246,7 @@ export async function autoRun(inputPath, { maxDepth = 6 } = {}) {
       '--capture-stages', '--json', '--quiet', '--progress', 'never'];
     const r = state.legacy
       ? await runLegacy(args, dirs)
-      : await runEngine(args, { ...dirs, label: 'auto', timeoutMs: CONFIG.engineTimeoutMs });
+      : await runEngine(args, { ...dirs, label: 'auto', timeoutMs: timeoutMs ?? CONFIG.engineTimeoutMs });
     const all = await walkDir(r.outDir);
     const files = pickCodeFiles(all);
     return { ok: r.code === 0 && files.length > 0, files, all, exitCode: r.code, stderr: r.stderr.slice(0, 500), workDir: r.workDir };
@@ -258,7 +258,7 @@ export async function autoRun(inputPath, { maxDepth = 6 } = {}) {
  * Note: the pyarmor_runtime_* sibling directory must ship with the input for
  * v8/v9 builds (users should upload the whole obfuscator output as a zip).
  */
-export async function pyarmorUnpack(inputPath) {
+export async function pyarmorUnpack(inputPath, { timeoutMs } = {}) {
   await probe();
   if (state.legacy) {
     return { ok: false, files: [], exitCode: 2, stderr: 'legacy engine 0.1.0 does not implement pyarmor unpack', workDir: null };
@@ -266,7 +266,7 @@ export async function pyarmorUnpack(inputPath) {
   return withSlot(async () => {
     const dirs = freshDirs();
     const args = ['pyarmor', 'unpack', inputPath, '-o', dirs.outDir, '--force', '--quiet'];
-    const r = await runEngine(args, { ...dirs, label: 'pyarmor unpack' });
+    const r = await runEngine(args, { ...dirs, label: 'pyarmor unpack', timeoutMs: timeoutMs ?? CONFIG.engineTimeoutMs });
     const all = await walkDir(r.outDir);
     const files = pickCodeFiles(all);
     const ok = files.length > 0;

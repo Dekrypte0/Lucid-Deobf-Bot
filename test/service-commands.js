@@ -92,7 +92,7 @@ await check('registry: all 16 catalog commands exist (prefix + slash) with exact
     assert.match(json.name, /^[-_\p{L}\p{N}]{1,32}$/u, `.${spec.cmd} is not a valid slash command name`);
     if (spec.serviceId) assert.equal(cmd.serviceCmd, true, `.${spec.cmd} must flag serviceCmd`);
   }
-  assert.equal(SERVICE_COMMANDS.length, 19, "catalog must list exactly 19 service commands (v2.26.0 added .xh + .obfio)");
+  assert.equal(SERVICE_COMMANDS.length, 22, "catalog must list exactly 22 service commands (added .wyn + .luarmor + .guard)");
   assert.equal(commandByName('l'), loggerCmd, '.l must be the environment logger');
 });
 

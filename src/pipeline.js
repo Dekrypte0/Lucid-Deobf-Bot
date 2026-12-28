@@ -88,13 +88,15 @@ export async function deobfuscate({ buffer, filename = 'input.lua', hintId = nul
   const staticLayers = detectLayers(buffer);
   const layerStack = [];
   const mergedStages = [];
-  const loopT0 = Date.now();
   let current = buffer;
   let best = null;
   let bestResConf = Infinity;
   let totalMs = 0;
 
   return withJobSlot(async () => {
+    // The budget belongs to the RUN, not the queue wait: start the clock after
+    // this job owns a slot so a busy queue never eats its deobfuscation time.
+    const loopT0 = Date.now();
     for (let i = 1; i <= MAX_PEEL_LAYERS; i++) {
       const bytesIn = current.length;
       let r = null;
@@ -144,7 +146,7 @@ export async function deobfuscate({ buffer, filename = 'input.lua', hintId = nul
       if (res && !res.obfuscated) break;
 
       const peelable = !r.binaryOutput && r.code && r.code.trim().length > 0
-        && Date.now() - loopT0 < CONFIG.engineTimeoutMs;
+        && Date.now() - loopT0 < CONFIG.engineTimeoutMs - 5_000;
       if (!peelable) break;
 
       // Progress guards: the next peel must SHRINK the code or DROP the
@@ -302,14 +304,27 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
   const t0 = Date.now();
   return (async () => {
     const stages = [];
+    let budgetHit = false;
+    const remaining = () => deadline - Date.now();
+    const canSpend = (ms = 1_500) => !Number.isFinite(deadline) || remaining() > ms;
+    // Clamp a lane's timeout to the time left inside the outer budget, keeping
+    // `reserveMs` for the always-available fallback (static peel / delivery).
+    const laneBudget = (wantMs, reserveMs = 10_000) => {
+      if (!Number.isFinite(deadline)) return wantMs;
+      return Math.max(0, Math.min(wantMs, remaining() - reserveMs));
+    };
+    // Past the budget we stop STARTING new lanes; we never abort the whole
+    // request. The pipeline always delivers its best recovery (or the
+    // unconditional static peel) instead of throwing "time budget exceeded".
     const stage = (name, detail) => {
-      if (Date.now() >= deadline) {
-        throw Object.assign(new Error(`deobfuscation time budget exceeded (${Math.round(CONFIG.engineTimeoutMs / 1000)}s)`), { code: 'timeout' });
-      }
+      if (Date.now() >= deadline) budgetHit = true;
       stages.push({ name, detail });
       logger.info({ detail }, `stage: ${name}`);
       if (onStage) { try { onStage(name, detail); } catch { /* ignore */ } }
     };
+    const budgetNote = () => (budgetHit || (Number.isFinite(deadline) && remaining() <= 0)
+      ? ` Time budget (${Math.round(CONFIG.engineTimeoutMs / 1000)}s) reached — later lanes were skipped so this result could still be delivered.`
+      : '');
 
     const detection = detectService(buffer);
 
@@ -417,7 +432,7 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
           originalSize: buffer.length,
           recoveredSize: luraphPartial.code.length,
           how: luraphPartial.how,
-          partialNote: luraphPartial.partialNote,
+          partialNote: `${luraphPartial.partialNote || ''}${budgetNote()}`.trim(),
           engine: await engine.probe(),
         };
       };
@@ -434,11 +449,13 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
         // Try the native Rust VM lifter first. This is the full capture + CFG/SSA
         // engine; the older Node/Python adapter below is a complementary
         // fallback. Incomplete traces are never promoted to a full-source hit.
+        const rustBudget = laneBudget(75_000, 12_000);
+        if (rustBudget >= 2_000) {
         stage('luraph15:rustvm-attempt', 'native Rust VM capture + symbolic CFG/SSA lift');
         try {
           const { runLuraphRust } = await import('./luraph-rust.js');
           const rustVm = await runLuraphRust(working.toString('utf8'), {
-            timeoutMs: Math.min(Math.max(15_000, deadline - Date.now() - 15_000), 75_000),
+            timeoutMs: rustBudget,
             version: detected.version || 'v15.1',
           });
           if (rustVm?.complete) {
@@ -469,6 +486,9 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
         } catch (e) {
           stage('luraph15:rustvm-miss', String(e?.message || e).slice(0, 140));
         }
+        } else {
+          stage('luraph15:rustvm-miss', 'time budget reached — lane skipped');
+        }
         // v15.2 layout (outer factory + maker returning the VM closure
         // directly) is what pes-151 targets; the v15.1-era engines above
         // miss it. For v15.2 run pes BEFORE the older ext engine; for
@@ -477,11 +497,16 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
         const isV152 = isLuraphV152Plus(detected.version);
         const remainingMs = () => deadline - Date.now();
         const tryPes152 = async () => {
+          const pesBudget = laneBudget(70_000, 10_000);
+          if (pesBudget < 2_000) {
+            stage('luraph15:pes-miss', 'time budget reached — lane skipped');
+            return null;
+          }
           stage('luraph15:pes-attempt', 'vendored pes-151 v15.2 devirtualizer (offline harness)');
           try {
             const { runPes152 } = await import('./luraph152-pes.js');
             const pes = await runPes152(working.toString('utf8'), {
-              timeoutMs: Math.min(Math.max(20_000, remainingMs() - 35_000), 70_000),
+              timeoutMs: pesBudget,
               version: detected.version || 'v15.2',
             });
             if (pes?.complete) {
@@ -518,13 +543,15 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
           const pesHit = await tryPes152();
           if (pesHit) return pesHit;
         }
+        const extBudget = laneBudget(60_000, 10_000);
+        if (extBudget >= 2_000) {
         stage('luraph15:ext-attempt', 'priority offline v15 recovery before generic engines');
         try {
           const { runExtDeobf } = await import('./luraph15-ext.js');
           const ext = await runExtDeobf(working.toString('utf8'), {
             // Never let a slow/mismatched vendor phase monopolize the whole
             // request. Leave room for the bounded VM fallback and response.
-            timeoutMs: Math.min(Math.max(15_000, deadline - Date.now() - 10_000), 60_000),
+            timeoutMs: extBudget,
             version: detected.version,
           });
           if (ext?.code) {
@@ -550,6 +577,9 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
         } catch (e) {
           stage('luraph15:ext-miss', String(e?.message || e).slice(0, 120));
         }
+        } else {
+          stage('luraph15:ext-miss', 'time budget reached — lane skipped');
+        }
         if (!isV152 && remainingMs() > 45_000) {
           // v15/v15.1 layouts the ext engine missed sometimes still lift in
           // pes-151 (different vmmap/driver generation). Bounded, once.
@@ -559,9 +589,10 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
       }
 
       // Dedicated static/hybrid engines for Fulcrum, Centurion v6, and Luraph v14.6–14.9
-      if (detected.id === 'fulcrum' && hasFulcrum()) {
+      const fulcrumBudget = laneBudget(90_000, 8_000);
+      if (detected.id === 'fulcrum' && hasFulcrum() && fulcrumBudget >= 2_000) {
         stage('fulcrum', 'static CFF + minilua string decryption + SSA + CFG structuring');
-        const ful = await deobfuscateFulcrum(working.toString('utf8'), { filename, timeoutMs: Math.min(CONFIG.engineTimeoutMs, 90_000) });
+        const ful = await deobfuscateFulcrum(working.toString('utf8'), { filename, timeoutMs: fulcrumBudget });
         if (ful && ful.ok && ful.code) {
           stage('fulcrum:hit', `${ful.code.length} bytes — ${ful.how}`);
           return {
@@ -580,9 +611,10 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
         }
         stage('fulcrum:miss', 'falling through to standard pipeline');
       }
-      if (detected.id === 'centurion' && hasCenturion()) {
+      const centurionBudget = laneBudget(60_000, 8_000);
+      if (detected.id === 'centurion' && hasCenturion() && centurionBudget >= 2_000) {
         stage('centurion', 'Centurion v6 static AST factory extraction');
-        const cent = await deobfuscateCenturion(working.toString('utf8'), { filename, timeoutMs: Math.min(CONFIG.engineTimeoutMs, 60_000) });
+        const cent = await deobfuscateCenturion(working.toString('utf8'), { filename, timeoutMs: centurionBudget });
         if (cent && cent.ok && cent.code) {
           stage('centurion:hit', `${cent.code.length} bytes — ${cent.how}`);
           return {
@@ -602,11 +634,14 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
         }
         stage('centurion:miss', 'falling through to standard pipeline');
       }
-      if ((detected.id === 'luraph' || detected.id === 'tokrascript') && isLuraphV14Minor(detected.version, 6, 99) && hasLuraph14x()) {
+      const l14xBudget = Math.min(
+        Math.max(15_000, Math.floor(CONFIG.engineTimeoutMs * 0.5)),
+        laneBudget(45_000, 20_000),
+      );
+      if ((detected.id === 'luraph' || detected.id === 'tokrascript') && isLuraphV14Minor(detected.version, 6, 99) && hasLuraph14x() && l14xBudget >= 2_000) {
         stage('luraph14x', `hybrid CFG+trace devirtualizer (${detected.version})`);
         // Bound this lane to half the engine budget: a miss must leave room
         // for the jailed VM capture lane (which recovers v14.8 at load()).
-        const l14xBudget = Math.max(15_000, Math.min(45_000, Math.floor(CONFIG.engineTimeoutMs * 0.5)));
         const l14x = await deobfuscateLuraph14x(working.toString('utf8'), { version: detected.version, filename, timeoutMs: l14xBudget });
         if (l14x && l14x.ok && l14x.code) {
           stage('luraph14x:hit', `${l14x.code.length} bytes — ${l14x.how}`);
@@ -630,12 +665,12 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
         stage('luraph14x:miss', 'falling through to standard pipeline');
       }
 
-      if (route === 'pyarmor') outcome = await runPyarmorRoute(inputPath, detected, stage, buffer);
-      else if (route === 'webcrack') outcome = await runWebcrackRoute(inputPath, buffer, stage);
-      else if (route === 'external') outcome = await runExternalRoute(inputPath, detected, stage, buffer.length);
-      else if (route === 'ported') outcome = await runPortedRoute(inputPath, detected, stage, buffer.length);
-      else if (route === 'lua-engine') outcome = await runLuaEngineRoute(inputPath, detected, stage, buffer.length);
-      else outcome = await runAutoRoute(inputPath, detected, stage, buffer.length);
+      if (route === 'pyarmor') outcome = await runPyarmorRoute(inputPath, detected, stage, buffer, deadline);
+      else if (route === 'webcrack') outcome = await runWebcrackRoute(inputPath, buffer, stage, deadline);
+      else if (route === 'external') outcome = await runExternalRoute(inputPath, detected, stage, buffer.length, deadline);
+      else if (route === 'ported') outcome = await runPortedRoute(inputPath, detected, stage, buffer.length, deadline);
+      else if (route === 'lua-engine') outcome = await runLuaEngineRoute(inputPath, detected, stage, buffer.length, deadline);
+      else outcome = await runAutoRoute(inputPath, detected, stage, buffer.length, deadline);
       // Preserve lifter miss notes (stub messages etc.) — the fallback tiers
       // below replace `outcome`, so they ride separately.
       if (route === 'ported' && !outcome.ok && outcome.portedNote) portedMissNote = outcome.portedNote;
@@ -648,21 +683,25 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
         // Last resort: opposite toolchain — engine auto for JS-looking input
         // that webcrack refused, webcrack for engine-refused JS-ish output…
         if (route !== 'auto' && route !== 'lua-engine') {
-          stage('fallback:auto', 'final generic engine pass');
-          const fb = await engine.autoRun(inputPath, { maxDepth: 6 });
-          if (fb.ok) {
-            // Skip stubs the generic pass may have merely extracted.
-            const filtered = [];
-            for (const f of fb.files) {
-              const d = await engine.readCodeFile(f);
-              if (!isPassthrough(d, working, shim.shimLine, detected.id)) filtered.push(f);
+          const fbBudget = laneBudget(CONFIG.engineTimeoutMs, 10_000);
+          if (fbBudget >= 1_500) {
+            stage('fallback:auto', 'final generic engine pass');
+            const fb = await engine.autoRun(inputPath, { maxDepth: 6, timeoutMs: fbBudget });
+            if (fb.ok) {
+              // Skip stubs the generic pass may have merely extracted.
+              const filtered = [];
+              for (const f of fb.files) {
+                const d = await engine.readCodeFile(f);
+                if (!isPassthrough(d, working, shim.shimLine, detected.id)) filtered.push(f);
+              }
+              if (filtered.length) outcome = { ...fb, files: filtered, how: 'engine auto (fallback)' };
+              else if (fb.workDir) await engine.cleanupWorkDir(fb.workDir);
             }
-            if (filtered.length) outcome = { ...fb, files: filtered, how: 'engine auto (fallback)' };
-            else if (fb.workDir) await engine.cleanupWorkDir(fb.workDir);
           }
         }
-        if (route !== 'webcrack' && !outcome.ok && looksLikeJs(buffer)) {
-          const wc = await webcrackRun(inputPath);
+        if (route !== 'webcrack' && !outcome.ok && looksLikeJs(buffer) && canSpend(2_000)) {
+          const wcBudget = laneBudget(160_000, 8_000);
+          const wc = await webcrackRun(inputPath, wcBudget);
           if (wc.ok) outcome = { ...wc, how: 'webcrack (fallback)' };
         }
       }
@@ -673,20 +712,24 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
         // their string pool at VM init — capture it without running anything
         // outside the sandbox).
         const h = await tryHarvest(inputPath, detected, lang, stage, stages, t0, buffer, filename, deadline);
-        if (h) return h;
+        if (h) {
+          const note = budgetNote();
+          return note ? { ...h, partialNote: `${h.partialNote || ''}${note}`.trim() } : h;
+        }
         // v2.24.0: vendored OmniDBF static lifter (MoonVeil envelope peel and
         // any non-PORTED_FIRST family). Skip if route === 'ported' already ran it.
         if (route !== 'external') {
-          const efb = await tryExternal(inputPath, detected, stage, stages, t0, buffer, lang);
+          const efb = await tryExternal(inputPath, detected, stage, stages, t0, buffer, lang, deadline);
           if (efb) return efb;
         }
         if (route !== 'ported') {
-          const pfb = await tryPorted(inputPath, detected, stage, stages, t0, buffer, lang);
+          const pfb = await tryPorted(inputPath, detected, stage, stages, t0, buffer, lang, deadline);
           if (pfb) return pfb;
         }
-        if ((detected.id === 'luraph' || detected.id === 'tokrascript') && isLuraphV14Minor(detected.version, 1, 3) && hasLuraph143()) {
+        const l143Budget = laneBudget(60_000, 8_000);
+        if ((detected.id === 'luraph' || detected.id === 'tokrascript') && isLuraphV14Minor(detected.version, 1, 3) && hasLuraph143() && l143Budget >= 2_000) {
           stage('luraph143', `Luraph ${detected.version} static payload decoder & disassembler`);
-          const l143 = await deobfuscateLuraph143(working.toString('utf8'), { timeoutMs: 60_000 });
+          const l143 = await deobfuscateLuraph143(working.toString('utf8'), { timeoutMs: l143Budget });
           if (l143 && l143.ok && l143.code) {
             stage('luraph143:hit', `${l143.code.length} bytes — ${l143.how}`);
             return {
@@ -736,7 +779,7 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
           originalSize: buffer.length,
           recoveredSize: peeled.recoveredSize,
           how: peeled.how,
-          partialNote: peeled.partialNote,
+          partialNote: `${peeled.partialNote || ''}${budgetNote()}`.trim(),
           engine: await engine.probe(),
         };
       }
@@ -796,14 +839,17 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
         // Every candidate was a passthrough echo — try the dynamic harvester.
         stage('passthrough-guard', 'all engine outputs identical to input');
         const h = await tryHarvest(inputPath, detected, lang, stage, stages, t0, buffer, filename, deadline);
-        if (h) return h;
+        if (h) {
+          const note = budgetNote();
+          return note ? { ...h, partialNote: `${h.partialNote || ''}${note}`.trim() } : h;
+        }
         // v2.26.0: upstream external engine fallback (passthrough path too).
         if (route !== 'external') {
-          const efb = await tryExternal(inputPath, detected, stage, stages, t0, buffer, lang);
+          const efb = await tryExternal(inputPath, detected, stage, stages, t0, buffer, lang, deadline);
           if (efb) return efb;
         }
         // v2.24.0: vendored static lifter fallback (passthrough path too).
-        const pfb = await tryPorted(inputPath, detected, stage, stages, t0, buffer, lang);
+        const pfb = await tryPorted(inputPath, detected, stage, stages, t0, buffer, lang, deadline);
         if (pfb) return pfb;
         const partial2 = await buildPartialReturn();
         if (partial2) return partial2;
@@ -832,7 +878,7 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
           originalSize: buffer.length,
           recoveredSize: peeled.recoveredSize,
           how: peeled.how,
-          partialNote: peeled.partialNote,
+          partialNote: `${peeled.partialNote || ''}${budgetNote()}`.trim(),
           engine: await engine.probe(),
         };
       }
@@ -859,18 +905,18 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
         const verStr = detected.version || '';
         const isV15 = isLuraphV15Plus(verStr);
         const isV14OrTokra = /^v1[0-4]/.test(verStr) || detected.id === 'tokrascript';
-        const budgetLeft = () => Math.max(15_000, CONFIG.engineTimeoutMs - (Date.now() - t0));
+        const budgetLeft = () => Math.max(0, laneBudget(150_000, 8_000));
 
         try {
           // Fast path for Luraph v15: try vendored CFG+SSA/trace devirtualizer FIRST
           // (~10s) before burning up to 120s in Fengari vm-lift.
-          if (isV15 && !priorityLuraph15) {
+          if (isV15 && !priorityLuraph15 && budgetLeft() >= 1_500) {
             stage('luraph15:ext-attempt', 'vendored v15 devirtualizer (full-source lift)');
             let ext = null;
             try {
               const { runExtDeobf } = await import('./luraph15-ext.js');
               ext = await runExtDeobf(buffer.toString('utf8'), {
-                timeoutMs: Math.min(budgetLeft(), 150_000),
+                timeoutMs: budgetLeft(),
                 version: verStr || 'v15',
               });
             } catch (e) {
@@ -984,16 +1030,19 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
             // payload binary from the build's own decoder, and the
             // loadstring() chunk. Emits a verified readable document. Falls
             // through to the older trace sweep on any miss.
-            stage('luraph14:state-devirt', 'runtime-state capture — deserialized program + decoded payload + loadstring chunk');
+            const dev14Budget = laneBudget(120_000, 8_000);
             let dev14 = null;
+            if (dev14Budget >= 1_500) {
+            stage('luraph14:state-devirt', 'runtime-state capture — deserialized program + decoded payload + loadstring chunk');
             try {
               const { runLuraph14Devirt } = await import('./luraph14.js');
               dev14 = await runLuraph14Devirt(buffer.toString('latin1'), {
-                timeoutMs: Math.min(CONFIG.engineTimeoutMs, 120_000),
+                timeoutMs: dev14Budget,
                 version: detected.version || 'v14',
               });
             } catch (e) {
               stage('luraph14:state-devirt:miss', String(e.message || e).slice(0, 120));
+            }
             }
             if (dev14 && dev14.code && dev14.code.length > 200) {
               stage('luraph14:state-devirt:hit', `${dev14.code.length} bytes — ${dev14.how}`);
@@ -1023,14 +1072,16 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
             // payloads materialize as chunks). Delivers: verified source
             // chunk > statement trace; on a total miss the payload-inventory
             // fallback below still runs.
-            stage('luraph14:trace-sweep', 'vendored offline emulator — statement + chunk + URL sweep');
+            const sweepBudget = laneBudget(120_000, 8_000);
             let sweep = null;
+            if (sweepBudget >= 1_500) {
+            stage('luraph14:trace-sweep', 'vendored offline emulator — statement + chunk + URL sweep');
             try {
               const { runExtTrace } = await import('./luraph15-ext.js');
               const base = path.basename(filename || '');
               const placeId = (/(?:^|[^0-9])(\d{6,12})[^0-9]*\.\w{0,5}$/.exec(base) || [])[1] || null;
               sweep = await runExtTrace(buffer.toString('utf8'), {
-                timeoutMs: Math.min(CONFIG.engineTimeoutMs, 120_000),
+                timeoutMs: sweepBudget,
                 version: detected.version || 'v14',
                 prelude: placeId ? `setprop(game, 'PlaceId', ${placeId})` : null,
                 fetchUrl: async (u) => {
@@ -1090,6 +1141,7 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
               stage('luraph14:trace:thin', `only ${sweep.statements} statements — falling through`);
             }
             }
+            }
             if (!binaryOutput
               && looksLikeLuraphInventory(data.toString('utf8'))
               && isV15) {
@@ -1102,10 +1154,10 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
               const { captureLuraph15 } = await import('./luau-capture.js');
               const { devirtFromCapture } = await import('./luraph15-devirt.js');
               const luauBin = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'luau');
-              const cap = await captureLuraph15(buffer.toString('utf8'), {
-                luauBin,
-                timeoutMs: Math.min(CONFIG.engineTimeoutMs, 150_000),
-              });
+              const capBudget = laneBudget(150_000, 8_000);
+              const cap = capBudget >= 1_500
+                ? await captureLuraph15(buffer.toString('utf8'), { luauBin, timeoutMs: capBudget })
+                : { ok: false };
               if (cap.ok) {
                 devirt = devirtFromCapture(cap, { detectedName: detected.name, version: detected.version || 'v15.x' });
               }
@@ -1170,7 +1222,7 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
         originalSize: buffer.length,
         recoveredSize: data.length,
         how: outcome.how || 'engine',
-        partialNote: luraphNote,
+        partialNote: luraphNote ? `${luraphNote}${budgetNote()}` : (budgetNote().trim() || undefined),
         engine: await engine.probe(),
       };
     } finally {
@@ -1204,6 +1256,7 @@ const HARVEST_ELIGIBLE = new Set([
   'luraph', 'tokrascript', 'moonsec_v1', 'moonsec_v2', 'moonsec_v3', 'ironbrew1', 'ironbrew2', 'ironbrew3',
   'psu', 'boronide', 'darksec', 'luaobfuscator_com', 'wearedevs', 'slua', 'moonveil',
   '77fuscator', 'xhider', 'goofyscator', 'ironveil', '25ms', 'synapsexen', 'wynfuscate',
+  'luarmor', 'luaguard',
   'clyde', 'luast', 'asteria', 'catph', 'devlyx', 'dexfuscator', 'realvux', 'lps',
   'unknown',
 ]);
@@ -1355,8 +1408,9 @@ async function tryHarvest(inputPath, detected, lang, stage, stages, t0, inBuffer
     try {
       const { runExtDeobf } = await import('./luraph15-ext.js');
       const extBudget = Number.isFinite(deadline)
-        ? Math.max(5_000, Math.min(CONFIG.engineTimeoutMs, 60_000, deadline - Date.now() - 10_000))
+        ? Math.max(0, Math.min(CONFIG.engineTimeoutMs, 60_000, deadline - Date.now() - 10_000))
         : Math.min(CONFIG.engineTimeoutMs, 60_000);
+      if (extBudget >= 1_500) {
       const ext = await runExtDeobf(inBuffer.toString('utf8'), {
         timeoutMs: extBudget,
         version: detected.version || 'v15',
@@ -1386,6 +1440,9 @@ async function tryHarvest(inputPath, detected, lang, stage, stages, t0, inBuffer
         };
       }
       stage('luraph15:ext-miss', 'dedicated devirtualizer did not match this build');
+      } else {
+        stage('luraph15:ext-miss', 'time budget reached — lane skipped');
+      }
     } catch (e) {
       stage('luraph15:ext-miss', String(e?.message || e).slice(0, 140));
     }
@@ -1460,6 +1517,10 @@ async function runHarvest(inputPath, detected, stage, deadline = Infinity) {
 /** Run the jailed lifting worker; returns the raw result or null (no stage output).
  *  A HIT is ≥3 recovered pool strings OR any captured load()-chunk OR a lift snapshot. */
 async function runLift(inputPath, detected, stage, deadline = Infinity) {
+  if (Number.isFinite(deadline) && deadline - Date.now() <= 1_500) {
+    stage('vm-lift:miss', 'time budget reached — lane skipped');
+    return null;
+  }
   stage('vm-lift', 'jailed VM run — chunk capture + state capture + behavioral opcode probing');
   try {
     // Dedicated Luraph recovery has already had first shot. Keep the generic
@@ -1469,7 +1530,7 @@ async function runLift(inputPath, detected, stage, deadline = Infinity) {
     // headroom so the unconditional static peel always gets its turn.
     let timeoutMs = Math.min(CONFIG.engineTimeoutMs, 120_000);
     if (Number.isFinite(deadline)) {
-      timeoutMs = Math.max(2_000, Math.min(timeoutMs, deadline - Date.now() - 10_000));
+      timeoutMs = Math.max(500, Math.min(timeoutMs, deadline - Date.now() - 8_000));
     }
     const h = await liftVM(inputPath, { timeoutMs });
     const nStrings = (h.strings || []).length;
@@ -1480,8 +1541,11 @@ async function runLift(inputPath, detected, stage, deadline = Infinity) {
     const nChunks = (h.chunks || []).length;
     const hasSnap = Boolean(h.lift && h.lift.snap);
     if (!h.ok || ((nStrings < 3 || keptStrings === 0) && nChunks === 0 && !hasSnap)) {
-      if (hasLua53()) {
-        const l53 = await runLua53Jailed(inputPath, { timeoutMs: Math.min(timeoutMs, 30_000) });
+      if (hasLua53() && (!Number.isFinite(deadline) || deadline - Date.now() > 2_500)) {
+        const l53Budget = Number.isFinite(deadline)
+          ? Math.max(500, Math.min(timeoutMs, 30_000, deadline - Date.now() - 4_000))
+          : Math.min(timeoutMs, 30_000);
+        const l53 = await runLua53Jailed(inputPath, { timeoutMs: l53Budget });
         const lStrings = (l53.strings || []).length;
         const lKept = reconstructPool(l53.strings || []).kept.length;
         const lChunks = (l53.chunks || []).length;
@@ -1601,7 +1665,11 @@ function sweepHitIsReal(outcome, inLen) {
   } catch { return true; }
 }
 
-async function runLuaEngineRoute(inputPath, detected, stage, inLen = 0) {
+async function runLuaEngineRoute(inputPath, detected, stage, inLen = 0, deadline = Infinity) {
+  const remaining = () => deadline - Date.now();
+  const laneBudget = (wantMs, reserveMs = 10_000) => Number.isFinite(deadline)
+    ? Math.max(0, Math.min(wantMs, remaining() - reserveMs))
+    : wantMs;
   const fam = ENGINE_FAMILY_BY_DETECT_ID[detected.id];
   if (fam) {
     // v2.13.0 — Prometheus deep static pass BEFORE the engine peel: undoes the
@@ -1609,7 +1677,7 @@ async function runLuaEngineRoute(inputPath, detected, stage, inLen = 0) {
     // (the obfuscator's own decoder runs in a jailed Lua state) and inlines
     // every decoded string at its call site. The engine peel alone only
     // delivers the pool dump for these builds.
-    if (fam === 'prometheus') {
+    if (fam === 'prometheus' && remaining() > 1_500) {
       stage('prom-deep', 'string-table rotation + decoder undo (behavioral)');
       try {
         const deep = await prometheusDeepPass(fs.readFileSync(inputPath));
@@ -1626,22 +1694,34 @@ async function runLuaEngineRoute(inputPath, detected, stage, inLen = 0) {
         stage('prom-deep:miss', `error: ${String(e && e.message || e).slice(0, 120)}`);
       }
     }
-    stage('lua-peel', `targeted family ${fam}`);
-    const a = await engine.luaPeel(inputPath, fam);
-    if (a.ok) return { ...a, how: `lua peel (${fam})` };
-    stage('lua-peel:miss', `exit ${a.exitCode}`);
+    const peelBudget = laneBudget(CONFIG.engineTimeoutMs, 12_000);
+    if (peelBudget >= 1_000) {
+      stage('lua-peel', `targeted family ${fam}`);
+      const a = await engine.luaPeel(inputPath, fam, { timeoutMs: peelBudget });
+      if (a.ok) return { ...a, how: `lua peel (${fam})` };
+      stage('lua-peel:miss', `exit ${a.exitCode}`);
+    } else {
+      stage('lua-peel:miss', 'time budget reached — lane skipped');
+    }
   }
-  stage('auto', 'engine auto pipeline (depth 6)');
-  const b = await engine.autoRun(inputPath, { maxDepth: 6 });
-  if (b.ok && sweepHitIsReal(b, inLen)) return { ...b, how: 'engine auto' };
-  if (b.ok) stage('auto:echo', `output ≈ input — not a real peel`);
-  if (b.workDir) await engine.cleanupWorkDir(b.workDir);
+  const autoBudget = laneBudget(CONFIG.engineTimeoutMs, 12_000);
+  if (autoBudget >= 1_000) {
+    stage('auto', 'engine auto pipeline (depth 6)');
+    const b = await engine.autoRun(inputPath, { maxDepth: 6, timeoutMs: autoBudget });
+    if (b.ok && sweepHitIsReal(b, inLen)) return { ...b, how: 'engine auto' };
+    if (b.ok) stage('auto:echo', `output ≈ input — not a real peel`);
+    if (b.workDir) await engine.cleanupWorkDir(b.workDir);
+  } else {
+    stage('auto:miss', 'time budget reached — lane skipped');
+  }
   const sweepDeadline = Date.now() + 30_000;
-  stage('sweep', 'targeted engine lua families');
+  if (remaining() > 8_000) stage('sweep', 'targeted engine lua families');
   for (const f of engine.ENGINE_LUA_FAMILIES) {
     if (f === fam) continue;
     if (Date.now() > sweepDeadline) { stage('sweep:budget', '30s sweep budget reached'); break; }
-    const c = await engine.luaPeel(inputPath, f);
+    const sb = Math.min(laneBudget(30_000, 8_000), sweepDeadline - Date.now());
+    if (sb < 1_000) { stage('sweep:budget', 'outer time budget reached'); break; }
+    const c = await engine.luaPeel(inputPath, f, { timeoutMs: sb });
     if (c.ok && sweepHitIsReal(c, inLen)) { stage('sweep:hit', f); return { ...c, how: `lua sweep (${f})` }; }
     if (c.ok) stage('sweep:echo', `${f} — output ≈ input, not a real peel`);
     if (c.workDir) await engine.cleanupWorkDir(c.workDir);
@@ -1655,11 +1735,23 @@ async function runLuaEngineRoute(inputPath, detected, stage, inLen = 0) {
 // routes; on a miss the ported static lifter (when one exists for the family)
 // runs immediately so its recovery isn't diluted by unrelated fallback tiers.
 
-async function runExternalRoute(inputPath, detected, stage, inLen = 0) {
+// Clamp a route/lane's own timeout to what is left in the outer run budget,
+// reserving a little room for delivery + the unconditional static peel.
+function routeBudget(deadline, wantMs, reserveMs = 8_000) {
+  if (!Number.isFinite(deadline)) return wantMs;
+  return Math.max(0, Math.min(wantMs, deadline - Date.now() - reserveMs));
+}
+
+async function runExternalRoute(inputPath, detected, stage, inLen = 0, deadline = Infinity) {
   const spec = externalEngineFor(detected.id);
   if (!spec) return { ok: false };
+  const rBudget = routeBudget(deadline, Math.min(CONFIG.engineTimeoutMs, 180_000));
+  if (rBudget < 1_000) {
+    stage('external:miss', 'time budget reached — lane skipped');
+    return { ok: false };
+  }
   stage('external:run', `${detected.name} → ${spec.label} (${Math.round(inLen / 1024)}KB in)`);
-  const r = await runExternal(detected.id, inputPath, { timeoutMs: Math.min(CONFIG.engineTimeoutMs, 180_000) });
+  const r = await runExternal(detected.id, inputPath, { timeoutMs: rBudget });
   if (r.ok) {
     stage('external:hit', `${r.output.length}B recovered — ${r.how}`);
     return {
@@ -1672,24 +1764,32 @@ async function runExternalRoute(inputPath, detected, stage, inLen = 0) {
   // Keep the ported lifter's priority for families covered by both bridges.
   const pfb = portedFamilyFor(detected.id);
   if (pfb) {
-    const p = await runPorted(detected.id, inputPath, { timeoutMs: Math.min(CONFIG.engineTimeoutMs, 180_000) });
-    if (p.ok) {
-      stage('ported:hit', `${p.output.length}B recovered — ${p.how}`);
-      return {
-        ok: true,
-        files: [{ name: 'deobfuscated.lua', buffer: Buffer.from(p.output, 'utf8') }],
-        how: `${p.how} (ported)`,
-      };
+    const pBudget = routeBudget(deadline, Math.min(CONFIG.engineTimeoutMs, 180_000));
+    if (pBudget >= 1_000) {
+      const p = await runPorted(detected.id, inputPath, { timeoutMs: pBudget });
+      if (p.ok) {
+        stage('ported:hit', `${p.output.length}B recovered — ${p.how}`);
+        return {
+          ok: true,
+          files: [{ name: 'deobfuscated.lua', buffer: Buffer.from(p.output, 'utf8') }],
+          how: `${p.how} (ported)`,
+        };
+      }
+      stage('ported:miss', String(p.error || 'no recovery').slice(0, 160));
     }
-    stage('ported:miss', String(p.error || 'no recovery').slice(0, 160));
   }
   return { ok: false, portedNote: r.unavailable ? String(r.error) : null };
 }
 
 /** Fallback-tier upstream engine — returns a COMPLETE result object (like tryHarvest). */
-async function tryExternal(inputPath, detected, stage, stages, t0, buffer, lang) {
+async function tryExternal(inputPath, detected, stage, stages, t0, buffer, lang, deadline = Infinity) {
   if (!externalEngineFor(detected.id)) return null;
-  const r = await runExternal(detected.id, inputPath, { timeoutMs: Math.min(CONFIG.engineTimeoutMs, 180_000) });
+  const rBudget = routeBudget(deadline, Math.min(CONFIG.engineTimeoutMs, 180_000));
+  if (rBudget < 1_000) {
+    stage('external:miss', 'time budget reached — lane skipped');
+    return null;
+  }
+  const r = await runExternal(detected.id, inputPath, { timeoutMs: rBudget });
   if (!r.ok) {
     stage('external:miss', String(r.error || 'no recovery').slice(0, 160));
     return null;
@@ -1718,11 +1818,16 @@ async function tryExternal(inputPath, detected, stage, stages, t0, buffer, lang)
 // ({ ok, files:[{name, buffer}] }) so the shared post-process / verify /
 // passthrough-guard machinery handles the result unchanged.
 
-async function runPortedRoute(inputPath, detected, stage, inLen = 0) {
+async function runPortedRoute(inputPath, detected, stage, inLen = 0, deadline = Infinity) {
   const fam = portedFamilyFor(detected.id);
   if (!fam) return { ok: false };
+  const pBudget = routeBudget(deadline, Math.min(CONFIG.engineTimeoutMs, 180_000));
+  if (pBudget < 1_000) {
+    stage('ported:miss', 'time budget reached — lane skipped');
+    return { ok: false };
+  }
   stage('ported:run', `${detected.name} → vendored OmniDBF static lifter (sandboxed worker, ${Math.round(inLen / 1024)}KB in)`);
-  const r = await runPorted(detected.id, inputPath, { timeoutMs: Math.min(CONFIG.engineTimeoutMs, 180_000) });
+  const r = await runPorted(detected.id, inputPath, { timeoutMs: pBudget });
   if (!r.ok) {
     stage('ported:miss', String(r.error || 'no recovery').slice(0, 200));
     // MoonVeil stub messages ("upload the payload file itself") and engine
@@ -1738,10 +1843,15 @@ async function runPortedRoute(inputPath, detected, stage, inLen = 0) {
 }
 
 /** Fallback-tier ported lifter — returns a COMPLETE result object (like tryHarvest). */
-async function tryPorted(inputPath, detected, stage, stages, t0, buffer, lang) {
+async function tryPorted(inputPath, detected, stage, stages, t0, buffer, lang, deadline = Infinity) {
   if (!portedFamilyFor(detected.id)) return null;
   const fam = portedFamilyFor(detected.id);
-  const r = await runPorted(detected.id, inputPath, { timeoutMs: Math.min(CONFIG.engineTimeoutMs, 180_000) });
+  const pBudget = routeBudget(deadline, Math.min(CONFIG.engineTimeoutMs, 180_000));
+  if (pBudget < 1_000) {
+    stage('ported:miss', 'time budget reached — lane skipped');
+    return null;
+  }
+  const r = await runPorted(detected.id, inputPath, { timeoutMs: pBudget });
   if (!r.ok) {
     stage('ported:miss', String(r.error || 'no recovery').slice(0, 160));
     return null;
@@ -1764,17 +1874,24 @@ async function tryPorted(inputPath, detected, stage, stages, t0, buffer, lang) {
   };
 }
 
-async function runAutoRoute(inputPath, _detected, stage, inLen = 0) {
-  stage('auto', 'engine auto pipeline (depth 6, packer chains included)');
-  const b = await engine.autoRun(inputPath, { maxDepth: 6 });
-  if (b.ok && sweepHitIsReal(b, inLen)) return { ...b, how: 'engine auto' };
-  if (b.ok) stage('auto:echo', 'output ≈ input — not a real peel');
-  if (b.workDir) await engine.cleanupWorkDir(b.workDir);
+async function runAutoRoute(inputPath, _detected, stage, inLen = 0, deadline = Infinity) {
+  const autoBudget = routeBudget(deadline, CONFIG.engineTimeoutMs, 10_000);
+  if (autoBudget >= 1_000) {
+    stage('auto', 'engine auto pipeline (depth 6, packer chains included)');
+    const b = await engine.autoRun(inputPath, { maxDepth: 6, timeoutMs: autoBudget });
+    if (b.ok && sweepHitIsReal(b, inLen)) return { ...b, how: 'engine auto' };
+    if (b.ok) stage('auto:echo', 'output ≈ input — not a real peel');
+    if (b.workDir) await engine.cleanupWorkDir(b.workDir);
+  } else {
+    stage('auto:miss', 'time budget reached — lane skipped');
+  }
   const sweepDeadline = Date.now() + 30_000;
-  stage('sweep', 'targeted engine lua families');
+  if (routeBudget(deadline, 30_000, 8_000) > 1_000) stage('sweep', 'targeted engine lua families');
   for (const f of engine.ENGINE_LUA_FAMILIES) {
     if (Date.now() > sweepDeadline) { stage('sweep:budget', '30s sweep budget reached'); break; }
-    const c = await engine.luaPeel(inputPath, f);
+    const sb = Math.min(routeBudget(deadline, 30_000, 8_000), sweepDeadline - Date.now());
+    if (sb < 1_000) { stage('sweep:budget', 'outer time budget reached'); break; }
+    const c = await engine.luaPeel(inputPath, f, { timeoutMs: sb });
     if (c.ok && sweepHitIsReal(c, inLen)) { stage('sweep:hit', f); return { ...c, how: `lua sweep (${f})` }; }
     if (c.ok) stage('sweep:echo', `${f} — output ≈ input, not a real peel`);
     if (c.workDir) await engine.cleanupWorkDir(c.workDir);
@@ -1807,16 +1924,22 @@ function familyWallNote(detected) {
     || 'The engine could not peel this sample with any known strategy — it may use an unsupported scheme or encrypted bytecode beyond static recovery.';
 }
 
-async function runPyarmorRoute(inputPath, detected, stage, buffer) {
+async function runPyarmorRoute(inputPath, detected, stage, buffer, deadline = Infinity) {
+  const pyBudget = routeBudget(deadline, CONFIG.engineTimeoutMs, 10_000);
+  if (pyBudget < 1_000) {
+    stage('pyarmor-unpack:miss', 'time budget reached — lane skipped');
+    return { ok: false, note: 'time budget reached before pyArmor unpack could start' };
+  }
   stage('pyarmor-unpack', 'static unpack (v6/v7 hook + v8/v9-pro)');
-  const a = await engine.pyarmorUnpack(inputPath);
+  const a = await engine.pyarmorUnpack(inputPath, { timeoutMs: pyBudget });
   if (a.ok) return { ...a, how: 'pyarmor static unpack' };
   stage('pyarmor:miss', `exit ${a.exitCode} — trying archive layout chain`);
 
   // v8/v9 ship pyarmor_runtime_* as a sibling directory — the unpack needs
   // that layout, so extract the user's archive and re-unpack each entry .py.
   if (buffer && buffer.subarray(0, 4).toString('latin1') === 'PK\x03\x04') {
-    const b = await engine.autoRun(inputPath, { maxDepth: 3 });
+    const zBudget = routeBudget(deadline, CONFIG.engineTimeoutMs, 10_000);
+    const b = await engine.autoRun(inputPath, { maxDepth: 3, timeoutMs: zBudget >= 1_000 ? zBudget : 5_000 });
     const entries = (b.all || [])
       .filter((f) => f.name.toLowerCase().endsWith('.py') && f.size > 0 && f.size < 2 * 1024 * 1024)
       .sort((x, y) => x.name.split('/').length - y.name.split('/').length)
@@ -1857,11 +1980,11 @@ async function runPyarmorRoute(inputPath, detected, stage, buffer) {
   return { ok: false, note: 'pyArmor unpack failed — v8/v9 builds ship a `pyarmor_runtime_*` folder that must be next to the script. Zip the WHOLE obfuscator output (script + runtime folder) and upload the zip.' };
 }
 
-async function webcrackRun(inputPath) {
+async function webcrackRun(inputPath, timeoutMs = 160_000) {
   const outPath = path.join(os.tmpdir(), `bxbot-wc-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.js`);
   const workerPath = fileURLToPath(new URL('./webcrack-worker.js', import.meta.url));
   const r = await spawnHardened(process.execPath, [workerPath, inputPath, outPath], {
-    timeoutMs: 160_000,
+    timeoutMs: Math.max(1_000, Math.min(160_000, timeoutMs)),
     label: 'webcrack',
     maxBuffer: 8 * 1024 * 1024,
   });
@@ -1871,15 +1994,25 @@ async function webcrackRun(inputPath) {
     // reaper (and run cleanup) handles the remainder.
     return { ok: true, files: [{ name: 'deobfuscated.js', path: outPath, size: st.size }], how: 'webcrack' };
   }
+  // Respect an explicit timeout kill as a budget miss rather than a parse error.
+  if (r.killed) return { ok: false, note: 'webcrack timed out before finishing this JavaScript.' };
   return { ok: false, note: 'webcrack could not process this JavaScript.' };
 }
 
-async function runWebcrackRoute(inputPath, buffer, stage) {
+async function runWebcrackRoute(inputPath, buffer, stage, deadline = Infinity) {
+  const wcBudget = routeBudget(deadline, 160_000, 8_000);
+  if (wcBudget < 1_000) {
+    stage('webcrack:miss', 'time budget reached — lane skipped');
+    return { ok: false, note: 'time budget reached before webcrack could start' };
+  }
   stage('webcrack', 'obfuscator.io / unminify / bundle unpack');
-  const a = await webcrackRun(inputPath);
+  const a = await webcrackRun(inputPath, wcBudget);
   if (a.ok) return a;
   stage('webcrack:miss', 'trying engine auto (JS pass)');
-  const b = await engine.autoRun(inputPath, { maxDepth: 6 });
-  if (b.ok) return { ...b, how: 'engine auto (JS)' };
+  const aBudget = routeBudget(deadline, CONFIG.engineTimeoutMs, 8_000);
+  if (aBudget >= 1_000) {
+    const b = await engine.autoRun(inputPath, { maxDepth: 6, timeoutMs: aBudget });
+    if (b.ok) return { ...b, how: 'engine auto (JS)' };
+  }
   return { ok: false, note: a.note };
 }
