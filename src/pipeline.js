@@ -12,7 +12,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CONFIG, ensureVarDir } from './config.js';
 import { logger } from './logger.js';
-import { detectService, guessLanguage } from './detect.js';
+import { detectService, guessLanguage, fullBufferHasMoonSecV3, serviceById } from './detect.js';
 import { resolveForced } from './service-catalog.js';
 import * as engine from './engine.js';
 import { postprocessFile, beautifyCode } from './postprocess.js';
@@ -36,6 +36,7 @@ import { runPorted, portedFamilyFor, PORTED_FIRST } from './ported.js';
 import { runExternal, externalEngineFor, EXTERNAL_FIRST } from './external-engines.js';
 import { liftFromHarvest } from './vm-lift.js';
 import { jteDecompile, isLuauBytecode, isLuaBytecode, jteBinaryPresent } from './jte-lift.js';
+import { liftFlatContainer, looksLikeFlatContainer } from './luraph-flat.js';
 import { residualObfuscation, detectLayers, peelSummary } from './layers.js';
 import { makeReadableLua, makeReadableJs, readabilityScore } from './readable.js';
 // AntiTamper V2 (v2.15.0): static defuse tier + reply-facing summary
@@ -334,6 +335,20 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
       : '');
 
     const detection = detectService(buffer);
+    // Whole-buffer MoonSec V3 safety net: detectService scans only the head
+    // and tail windows; a large VM template can carry its watermark deeper in.
+    if (detection.best?.service?.id !== 'moonsec_v3' && fullBufferHasMoonSecV3(buffer)) {
+      const svc = serviceById('moonsec_v3');
+      if (svc) {
+        detection.best = {
+          service: svc,
+          score: 100,
+          confidence: 99,
+          evidence: ['MoonSec V3 marker (full-buffer scan)'],
+          version: null,
+        };
+      }
+    }
 
     // Per-service commands (.lph, .ms3, .goofy, …): pin the family the user
     // explicitly asked for. A strong auto-hit on an ACCEPTED sibling family
@@ -450,6 +465,68 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
       };
       const route = pickRoute(detected, lang, buffer);
       stage('detect', `${detected.name} ${detected.version || ''} (${detected.confidence}%) → route ${route}${forcedSvc ? ` [forced via .${forced.tag}]` : ''}`);
+
+      // Luraph replica flat-container lift: the platform's supplied obfuscator
+      // lowers standard Luau bytecode to a flat VM container inside the usual
+      // two-LPH wire. Translate the VM words back to a standard Luau v14 chunk
+      // and decompile it with jte to readable source. Runs before the v15
+      // method-VM lanes; real v15 samples fail the fast container probe and
+      // fall through unchanged.
+      const wantsFlatLift = lang === 'lua'
+        && (detected.id === 'luraph' || detected.id === 'tokrascript' || detected.id === 'unknown'
+          || looksLikeFlatContainer(working));
+      if (wantsFlatLift) {
+        const flatBudget = laneBudget(20_000, 8_000);
+        if (flatBudget >= 1_000) {
+          let flat = null;
+          try {
+            flat = liftFlatContainer(working);
+          } catch (e) {
+            stage('luraph-flat:miss', String(e?.message || e).slice(0, 120));
+          }
+          if (flat?.luac) {
+            stage('luraph-flat:lift', `flat VM container → standard Luau v14 bytecode (${flat.luac.length}B, ${flat.lps.length} protos)`);
+            const jteBudget = Math.max(1_000, laneBudget(30_000, 8_000));
+            const dec = await jteDecompile(flat.luac, { deobfuscate: true, flatten: true, timeoutMs: jteBudget });
+            if (dec.ok && dec.code && dec.code.trim()) {
+              const post = postprocessFile('recovered.lua', Buffer.from(dec.code, 'utf8'));
+              stage('luraph-flat:hit', `${post.data.length}B — ${dec.how}`);
+              return {
+                ok: true,
+                code: post.data.toString('utf8'),
+                binaryOutput: false,
+                outputBuffer: null,
+                codeName: 'recovered.lua',
+                detected, stages, durationMs: Date.now() - t0, lang,
+                verification: verifyCode(post.data.toString('utf8'), { lang: 'lua', filename: 'recovered.lua' }),
+                originalSize: buffer.length,
+                recoveredSize: post.data.length,
+                how: 'Luraph flat-container bytecode lift + jte decompile',
+                partialNote: `Flat VM container translated to standard Luau v14 bytecode (${flat.lps.length} protos) and decompiled by jte (${dec.how}). Heavily control-flow-flattened builds may still carry a state-machine dispatcher in the recovered source; run/verify it against the original behaviour.`,
+                engine: await engine.probe(),
+              };
+            }
+            stage('luraph-flat:jte-miss', dec.note || 'jte unavailable');
+            // Honest partial: deliver the lifted standard Luau bytecode chunk.
+            return {
+              ok: true,
+              code: '',
+              binaryOutput: true,
+              outputBuffer: flat.luac,
+              codeName: 'recovered-luau-bc.luac',
+              detected, stages, durationMs: Date.now() - t0, lang,
+              verification: { status: 'unverifiable', lang: 'bytecode', detail: 'Luau v14 bytecode lifted from flat VM container' },
+              originalSize: buffer.length,
+              recoveredSize: flat.luac.length,
+              how: 'Luraph flat-container bytecode lift (Luau v14 chunk; jte decompile unavailable)',
+              partialNote: `The flat container was translated to a standard Luau v14 bytecode chunk (${flat.lps.length} protos, ${flat.luac.length}B), but the jte decompiler could not produce source (${dec.note || 'unavailable'}). The bytecode artifact is attached.`,
+              engine: await engine.probe(),
+            };
+          }
+        } else {
+          stage('luraph-flat:miss', 'time budget reached — lane skipped');
+        }
+      }
 
       // Run the dedicated offline v15 recovery before generic engines. On
       // production hosts the generic sweep can consume most of the request
@@ -696,12 +773,17 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
       // Preserve lifter miss notes (stub messages etc.) — the fallback tiers
       // below replace `outcome`, so they ride separately.
       if (route === 'ported' && !outcome.ok && outcome.portedNote) portedMissNote = outcome.portedNote;
-      if (route === 'external' && !outcome.ok && outcome.portedNote) {
-        portedMissNote = outcome.portedNote;
-        // runExternalRoute only sets portedNote when the upstream engine was
-        // unavailable (missing runtime/binary) — always surface that reason in
-        // the fallback note instead of implying the sample failed to match.
-        if (!externalMissNote) externalMissNote = outcome.portedNote;
+      if (route === 'external' && !outcome.ok) {
+        if (outcome.portedNote) {
+          portedMissNote = outcome.portedNote;
+          // runExternalRoute only sets portedNote when the upstream engine was
+          // unavailable (missing runtime/binary) — always surface that reason in
+          // the fallback note instead of implying the sample failed to match.
+          if (!externalMissNote) externalMissNote = outcome.portedNote;
+        }
+        // Surface the engine's own failure (crash, decompile error, missing
+        // runtime) in the static-peel fallback note instead of a generic wall.
+        if (!externalMissNote && outcome.externalNote) externalMissNote = outcome.externalNote;
       }
 
       if (!outcome.ok) {
@@ -1809,7 +1891,11 @@ async function runExternalRoute(inputPath, detected, stage, inLen = 0, deadline 
       stage('ported:miss', String(p.error || 'no recovery').slice(0, 160));
     }
   }
-  return { ok: false, portedNote: r.unavailable ? String(r.error) : null };
+  return {
+    ok: false,
+    portedNote: r.unavailable ? String(r.error) : null,
+    externalNote: r.error ? String(r.error) : null,
+  };
 }
 
 /** Fallback-tier upstream engine — returns a COMPLETE result object (like tryHarvest). */

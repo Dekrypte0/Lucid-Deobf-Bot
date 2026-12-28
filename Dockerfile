@@ -17,6 +17,15 @@ COPY vendor/external/2zvh-luraph/src/resources src/resources
 WORKDIR /build/luraph/src/native
 RUN cargo build --locked --release
 
+# Build the jte Lua/Luau bytecode decompiler CLI (research/jte-lua-decompiler).
+# src/jte-lift.js runs it on captured/lifted bytecode; src/luraph-flat.js feeds
+# it the Luau v14 chunk lifted from flat Luraph containers.
+FROM rust:stable-bookworm AS jte-builder
+WORKDIR /build/jte
+COPY research/jte-lua-decompiler/lua-decompiler-ast ./lua-decompiler-ast
+WORKDIR /build/jte/lua-decompiler-ast
+RUN cargo build --locked --release -p cli
+
 # Supply the framework-dependent .NET 8 runtime required by the vendored
 # MoonSec V3 devirtualizer (MoonsecDeobfuscator.dll) and the prebuilt .NET
 # family engines. Without it the MoonSec V3 lane is skipped at runtime and
@@ -46,9 +55,11 @@ COPY . .
 RUN node scripts/patch-fengari-luau.mjs
 COPY --from=engine-builder /build/engine/target/release/bypassx-deobf /app/bin/bypassx-deobf
 COPY --from=luraph-vm-builder /build/luraph/src/native/target/release/luraph-deob /app/bin/luraph-deob
-RUN chmod 0755 /app/bin/bypassx-deobf /app/bin/luraph-deob /app/vendor/external/2zvh-luraph/src/bin/linux-x86_64/luau /app/vendor/external/2zvh-luraph/src/bin/linux-x86_64/luau-ast \
+COPY --from=jte-builder /build/jte/lua-decompiler-ast/target/release/cli /app/bin/jte
+RUN chmod 0755 /app/bin/bypassx-deobf /app/bin/luraph-deob /app/bin/jte /app/vendor/external/2zvh-luraph/src/bin/linux-x86_64/luau /app/vendor/external/2zvh-luraph/src/bin/linux-x86_64/luau-ast \
     /app/vendor/external/rex-deob/engines/moonsec/lua/lua5.1 \
     && /app/bin/bypassx-deobf --version \
+    && /app/bin/jte --help >/dev/null \
     && /app/bin/luraph-deob --help >/dev/null \
     && test -f /app/vendor/external/2zvh-luraph/src/runtime/envlog.luau \
     && python3 --version \
@@ -59,6 +70,7 @@ RUN chmod 0755 /app/bin/bypassx-deobf /app/bin/luraph-deob /app/vendor/external/
     && java -jar /app/vendor/external/rex-deob/engines/moonsec/unluac.jar --nodebug /tmp/moonsec-smoke.luac > /tmp/moonsec-smoke.lua \
     && grep -q 'loadstring' /tmp/moonsec-smoke.lua \
     && rm -f /tmp/moonsec-smoke.luac /tmp/moonsec-smoke.lua \
+    && node --input-type=module -e "import fs from 'node:fs'; import { liftFlatContainer } from './src/luraph-flat.js'; import { jteDecompile } from './src/jte-lift.js'; const lifted = liftFlatContainer(fs.readFileSync('/app/test/fixtures/luraph-v15.1-replica-trace-sample.lua')); const d = await jteDecompile(lifted.luac, { deobfuscate: true, flatten: true }); if (!d.ok || !/Hello, world/.test(d.code || '')) { console.error(d.note || 'flat lift smoke failed'); process.exit(1); }" \
     && node --input-type=module -e "import('./src/luraph15-ext.js').then(({probeExtEngine}) => { const p = probeExtEngine(); if (!p.available) { console.error(p.reason); process.exit(1); } })" \
     && node --input-type=module -e "import('./src/external-engines.js').then(({EXTERNAL_ENGINES, externalBlockReason}) => { const b = externalBlockReason(EXTERNAL_ENGINES.moonsec_v3); if (b) { console.error('moonsec_v3 unavailable:', b); process.exit(1); } })"
 ENV ENGINE_PATH=/app/bin/bypassx-deobf

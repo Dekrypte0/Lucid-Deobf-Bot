@@ -28,6 +28,10 @@ await check('bytecode sniffing: RSB1 Luau + \\x1bLua signatures detected, source
   assert.equal(isLuaBytecode(Buffer.from('local x = 1')), false);
   assert.equal(isLuauBytecode(Buffer.from('RSB')), false, 'too short');
   assert.equal(isLuaBytecode(null), false);
+  // Raw Luau v3-14 chunks (no RSB1 container) must sniff too.
+  assert.equal(isLuauBytecode(Buffer.from([0x0e, 0x03, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05])), true, 'raw Luau v14 chunk');
+  assert.equal(isLuauBytecode(Buffer.from([0x03, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])), true, 'raw Luau v3 chunk');
+  assert.equal(isLuauBytecode(Buffer.from([0x0f, 0x03, 0, 0, 0, 0, 0, 0])), false, 'version outside 3..14');
 });
 
 await check('graceful absence: no binary → ok:false with honest note, never throws', async () => {

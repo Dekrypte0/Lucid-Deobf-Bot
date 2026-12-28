@@ -30,7 +30,9 @@ globalThis.fetch = async (url, init) => {
   const u = String(url);
   calls.push(`fetch:${u.slice(0, 60)}`);
   if (u.startsWith('https://attach.mock/ok')) {
-    return { ok: true, status: 200, arrayBuffer: async () => Buffer.from(TINY_LUA).buffer, headers: new Map() };
+    // Copy out of Buffer's pooled slab: `.buffer` alone is the whole 8KB pool,
+    // which can contain stale bytes from earlier tests.
+    return { ok: true, status: 200, arrayBuffer: async () => Uint8Array.from(Buffer.from(TINY_LUA)).buffer, headers: new Map() };
   }
   if (u.startsWith('https://attach.mock/fail')) return { ok: false, status: 404, arrayBuffer: async () => new ArrayBuffer(0), headers: new Map() };
   if (u.startsWith('https://pastefy.app/api/v2/paste')) {

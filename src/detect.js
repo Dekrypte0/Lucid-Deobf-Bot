@@ -57,8 +57,8 @@ export const SERVICES = [
     id: 'moonsec_v3', name: 'MoonSec V3', lang: 'lua', tier: TIER.FULL, engineFamily: 'moonsec-v3',
     versions: 'V3 (static devirtualizer + luadec decompile via rex-deob engine)',
     indicators: [
-      { re: /protected with MoonSec\s*V?3/i, weight: 60, label: 'MoonSec V3 header' },
-      { re: /\bMoonSec\s*V3\b|\bMoonSecV3\b|\bMOSV3\b/i, weight: 40, label: 'MoonSec V3 token' },
+      { re: /protected[\s_]+with[\s_]+MoonSec\s*V?3|Protected[_ ]by[_ ]MoonSec\s*V?3/i, weight: 60, label: 'MoonSec V3 header' },
+      { re: /\bMoonSec[\s_-]*V?3\b|\bMOSV3\b/i, weight: 40, label: 'MoonSec V3 token' },
       { re: /\bmoonsec_v3\b/i, weight: 45, label: 'moonsec_v3 token' },
       { re: /e%0xf9c<0x7ce|e%0x2c98<0x164c|\bl\[e\]=0x1\b/, weight: 40, label: 'MoonSec V3 dispatcher signature' },
       { re: /\bmoonsec\b/i, weight: 10, label: 'moonsec mention' },
@@ -441,6 +441,22 @@ export const SERVICES = [
 // `_0x` identifier flood is the single strongest JS signal).
 const COUNT_0X_RE = /_0x[0-9a-f]{4,}\b/g;
 
+// MoonSec V3 watermark / token variants, matched across the WHOLE buffer
+// (detectService normally reads only head+tail windows, and large VM templates
+// can bury the banner past the head window).
+const MOON3_FULL_RE = /protected[\s_]+with[\s_]+MoonSec\s*V?3|Protected[_ ]by[_ ]MoonSec\s*V?3|\bMoonSec[\s_-]*V?3\b|\bMOSV3\b/i;
+export function fullBufferHasMoonSecV3(buf) {
+  if (!buf || !buf.length) return false;
+  try {
+    const MAX = 64 * 1024 * 1024;
+    if (buf.length <= MAX) return MOON3_FULL_RE.test(buf.toString('latin1'));
+    return MOON3_FULL_RE.test(buf.subarray(0, MAX / 2).toString('latin1'))
+      || MOON3_FULL_RE.test(buf.subarray(buf.length - MAX / 2).toString('latin1'));
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Detect the obfuscator/packer of a buffer.
  * Returns { top, candidates, lang, version } where each candidate is
@@ -450,6 +466,7 @@ export function detectService(buf) {
   const head = buf.subarray(0, 256 * 1024).toString('latin1').replace(/\0/g, '');
   const tail = buf.length > 256 * 1024 ? buf.subarray(buf.length - 64 * 1024).toString('latin1').replace(/\0/g, '') : '';
   const text = head + '\n' + tail;
+  const moon3OutsideWindows = fullBufferHasMoonSecV3(buf) && !MOON3_FULL_RE.test(text);
 
   // binary magic checks
   const isPE = buf.length > 2 && buf[0] === 0x4d && buf[1] === 0x5a;
@@ -470,6 +487,11 @@ export function detectService(buf) {
         evidence.push(ind.label);
         if (ind.version && m[ind.version]) version = `v${m[ind.version].replace(/^v/, '')}`;
       }
+    }
+
+    if (service.id === 'moonsec_v3' && moon3OutsideWindows) {
+      score += 60;
+      evidence.push('MoonSec V3 header (full-buffer scan)');
     }
 
     if (service.extra === 'count_0x') {

@@ -97,6 +97,11 @@ ok('detection + service commands cover all wired families', () => {
     ['--[[ generated using MoonVeil v1.4.5 ]] local x=1', 'moonveil'],
     ['--[[ 77fuscator v0.6.1 ]] local x=1', '77fuscator'],
     ['local x = "6pack" -- goofyscator', 'goofyscator'],
+    // MoonSec V3 watermark / token variants must classify as moonsec_v3.
+    ['--[[ This file was protected with MoonSec V3 ]] local x=1', 'moonsec_v3'],
+    ['--[[ Protected_by_MoonSecV3 ]] local x=1', 'moonsec_v3'],
+    ['local x = 1 -- MoonSecV3 build', 'moonsec_v3'],
+    ['local l={} l[1]=0x1 if e%0xf9c<0x7ce then end', 'moonsec_v3'],
   ];
   for (const [src, id] of samples) {
     const d = detectService(Buffer.from(src));
