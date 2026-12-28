@@ -44,6 +44,7 @@ const SUITES = [
   { name: 'external-engines.js', timeoutMs: 180_000 }, // v2.26.0 - eight vendored upstream engine bridges
   { name: 'engine-legacy.js', timeoutMs: 120_000 },      // v0.1.0 bot adapter: deobfuscate translation + echo rejection
   { name: 'time-budget.js', timeoutMs: 120_000 },        // budget-exhaustion fallback never throws "time budget exceeded"
+  { name: 'honesty.js', timeoutMs: 120_000 },            // false "Full Recovery" guards: accuracy gates + honest replies + ext probe (v2.28.0)
 ];
 
 let failed = 0;

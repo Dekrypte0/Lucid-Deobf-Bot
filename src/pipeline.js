@@ -162,6 +162,16 @@ export async function deobfuscate({ buffer, filename = 'input.lua', hintId = nul
     }
 
     if (!best) throw new Error('deobfuscation produced no result');
+    // Never let a syntax-failed artifact ride as clean source: keep it, but
+    // flag it partial so the reply downgrades the card instead of claiming
+    // full recovery.
+    if (!best.binaryOutput && best.verification?.status === 'failed') {
+      best.isPartial = true;
+      const note = 'Output failed syntax verification — delivered as an unverified artifact, not as recovered source.';
+      if (!String(best.partialNote || '').includes('failed syntax verification')) {
+        best.partialNote = best.partialNote ? `${best.partialNote} ${note}` : note;
+      }
+    }
     best.layers = layerStack;
     best.inputLayers = staticLayers;
     best.layerSummary = layerStack.length > 1
@@ -237,6 +247,14 @@ function augmentIteration(r, i, bytesIn, layerStack) {
     } catch { /* readability never fails a job */ }
     try { r.readability = readabilityScore(r.code, lang); } catch { /* advisory */ }
     try { res = residualObfuscation(r.code, lang); } catch { res = null; }
+    r.residual = res
+      ? {
+          obfuscated: Boolean(res.obfuscated),
+          confidence: res.confidence,
+          family: res.residualFamily?.name || null,
+          signals: (res.signals || []).slice(0, 4).map((s) => s.label),
+        }
+      : null;
   }
   layerStack.push({
     index: i,
@@ -639,7 +657,13 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
         if (extBudget >= 2_000) {
         stage('luraph15:ext-attempt', 'priority offline v15 recovery before generic engines');
         try {
-          const { runExtDeobf } = await import('./luraph15-ext.js');
+          const { runExtDeobf, probeExtEngine } = await import('./luraph15-ext.js');
+          const extProbe = probeExtEngine();
+          if (!extProbe.available) {
+            // Surface WHY the priority lane is unavailable (python/luau/vendor)
+            // instead of a generic miss — essential on minimal VPS hosts.
+            stage('luraph15:ext-miss', `unavailable: ${extProbe.reason}`);
+          } else {
           const ext = await runExtDeobf(working.toString('utf8'), {
             // Never let a slow/mismatched vendor phase monopolize the whole
             // request. Leave room for the bounded VM fallback and response.
@@ -666,6 +690,7 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
                   ? 'Luraph v15 devirtualization (offline behaviour trace; run completed)'
                   : 'Luraph v15 partial behaviour trace (emulator run aborted)')
                 : 'Luraph v15 devirtualization (offline CFG+SSA lift)',
+              isPartial: ext.phase === 'trace',
               partialNote: ext.phase === 'trace'
                 ? `Only statements observed in the offline emulator are included; this is not guaranteed complete source. Run status: ${ext.runStatus || 'unknown'}.`
                 : `Source reconstructed by offline CFG+SSA devirtualization (${ext.how}).`,
@@ -673,6 +698,7 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
             };
           }
           stage('luraph15:ext-miss', 'priority offline devirtualizer did not match; continuing generic recovery');
+          }
         } catch (e) {
           stage('luraph15:ext-miss', String(e?.message || e).slice(0, 120));
         }
@@ -905,41 +931,32 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
         try {
           raw = f.buffer || (await engine.readCodeFile(f));
         } catch { continue; }
-        if (isPassthrough(raw, working, shim.shimLine, detected.id)) continue;
-
-        // Binary-output guard: unpacked native binaries (UPX etc.) cannot ride
-        // a text paste and have no parser — accept them directly.
-        const probe = raw.subarray(0, 4096);
-        let nuls = 0;
-        for (const b of probe) if (b === 0) nuls += 1;
-        const binaryOutput = nuls > probe.length * 0.05;
-
-        const post = binaryOutput ? { data: raw, passes: [] } : postprocessFile(f.name, raw);
-
-        // v2.10.0 junk-output gate (text candidates, AFTER post-processing —
-        // beautify can inflate a machine-grade template further, seen live on
-        // Hercules v1.6.x: 349 KB in → 232 KB engine out → 366 KB beautified at
-        // readability 10). Such output is the engine's runner template, not
-        // recovered code — skipping it falls through to harvest/static-peel,
-        // which deliver real signal instead of noise.
-        if (!binaryOutput && isJunkEngineOutput(post.data, buffer.length)) {
-          stage('accuracy:junk', `candidate ${i + 1}/${candidateCount} (${f.name}) is ${post.data.length}B machine-grade expansion — rejected`);
+        // Accuracy gates (v2.28.0): reject passthrough/near-passthrough echoes,
+        // junk expansions, syntax-failed outputs and still-obfuscated wrappers
+        // before they can be picked as the delivered result.
+        const evaluated = evaluateEngineCandidate(raw, {
+          working,
+          shimLine: shim.shimLine,
+          detectedId: detected.id,
+          verifyLang,
+          inputLength: buffer.length,
+          fileName: f.name,
+        });
+        if (!evaluated.accept) {
+          stage(`accuracy:${evaluated.kind}`, `candidate ${i + 1}/${candidateCount} (${f.name}) rejected — ${evaluated.reason}`);
           continue;
         }
-
-        const verification = binaryOutput
-          ? { status: 'unverifiable', lang: 'binary', detail: 'binary output — no source parser' }
-          : verifyCode(post.data.toString('utf8'), { lang: verifyLang, filename: f.name });
-
-        if (!picked || verification.status === 'verified' || binaryOutput) {
-          picked = { name: f.name, data: post.data, post, verification, binaryOutput, path: f.path };
-          if (verification.status === 'verified') stage('verify', verification.detail);
-          else stage('verify', `${verification.status} — ${verification.detail}`);
-          if (i > 0 && (verification.status === 'verified' || binaryOutput)) {
-            stage('accuracy:pick', `candidate ${i + 1}/${candidateCount} (${f.name}) parses — promoted over the first`);
-          }
-          if (verification.status === 'verified' || binaryOutput) break;
-        }
+        picked = {
+          name: f.name,
+          data: evaluated.post.data,
+          post: evaluated.post,
+          verification: evaluated.verification,
+          binaryOutput: evaluated.binaryOutput,
+          path: f.path,
+        };
+        if (evaluated.verification.status === 'verified') stage('verify', evaluated.verification.detail);
+        else stage('verify', `${evaluated.verification.status} — ${evaluated.verification.detail}`);
+        break; // first accepted candidate is verified source or a binary artifact
       }
 
       if (!picked) {
@@ -1020,12 +1037,19 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
           if (isV15 && !priorityLuraph15 && budgetLeft() >= 1_500) {
             stage('luraph15:ext-attempt', 'vendored v15 devirtualizer (full-source lift)');
             let ext = null;
+            let extUnavailable = false;
             try {
-              const { runExtDeobf } = await import('./luraph15-ext.js');
-              ext = await runExtDeobf(buffer.toString('utf8'), {
-                timeoutMs: budgetLeft(),
-                version: verStr || 'v15',
-              });
+              const { runExtDeobf, probeExtEngine } = await import('./luraph15-ext.js');
+              const extProbe = probeExtEngine();
+              if (!extProbe.available) {
+                extUnavailable = true;
+                stage('luraph15:ext:miss', `unavailable: ${extProbe.reason}`);
+              } else {
+                ext = await runExtDeobf(buffer.toString('utf8'), {
+                  timeoutMs: budgetLeft(),
+                  version: verStr || 'v15',
+                });
+              }
             } catch (e) {
               stage('luraph15:ext:miss', String(e.message || e).slice(0, 120));
             }
@@ -1049,13 +1073,14 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
                     ? 'Luraph v15 devirtualization (vendored behaviour trace; run completed)'
                     : 'Luraph v15 partial behaviour trace (emulator run aborted)')
                   : 'Luraph v15 devirtualization (vendored CFG+SSA lift)',
+                isPartial: tracePhase,
                 partialNote: tracePhase
                   ? `Only statements observed in the offline emulator are included; this is not guaranteed complete source. Run status: ${ext.runStatus || 'unknown'}. (${ext.how})`
                   : `Source reconstructed by the vendored CFG+SSA devirtualizer (${ext.how}).`,
                 engine: await engine.probe(),
               };
             }
-            stage('luraph15:ext:miss', 'vendored engine could not lift this layout');
+            if (!extUnavailable) stage('luraph15:ext:miss', 'vendored engine could not lift this layout');
           }
 
           const h = await runLift(inputPath, detected, stage, deadline);
@@ -1513,11 +1538,15 @@ async function tryHarvest(inputPath, detected, lang, stage, stages, t0, inBuffer
       ? 'opaque Lua VM heuristic matched; trying dedicated offline v15 recovery'
       : 'dedicated offline v15 devirtualizer before generic VM capture');
     try {
-      const { runExtDeobf } = await import('./luraph15-ext.js');
+      const { runExtDeobf, probeExtEngine } = await import('./luraph15-ext.js');
       const extBudget = Number.isFinite(deadline)
         ? Math.max(0, Math.min(CONFIG.engineTimeoutMs, 60_000, deadline - Date.now() - 10_000))
         : Math.min(CONFIG.engineTimeoutMs, 60_000);
       if (extBudget >= 1_500) {
+      const extProbe = probeExtEngine();
+      if (!extProbe.available) {
+        stage('luraph15:ext-miss', `unavailable: ${extProbe.reason}`);
+      } else {
       const ext = await runExtDeobf(inBuffer.toString('utf8'), {
         timeoutMs: extBudget,
         version: detected.version || 'v15',
@@ -1540,6 +1569,7 @@ async function tryHarvest(inputPath, detected, lang, stage, stages, t0, inBuffer
               ? 'Luraph v15 devirtualization (offline behaviour trace; run completed)'
               : 'Luraph v15 partial behaviour trace (emulator run aborted)')
             : 'Luraph v15 devirtualization (offline CFG+SSA lift)',
+          isPartial: ext.phase === 'trace',
           partialNote: ext.phase === 'trace'
             ? `Only statements observed in the offline emulator are included; completeness is not guaranteed. Run status: ${ext.runStatus || 'unknown'}. (${ext.how})`
             : `Source reconstructed by the vendored offline devirtualizer (${ext.how}).`,
@@ -1547,6 +1577,7 @@ async function tryHarvest(inputPath, detected, lang, stage, stages, t0, inBuffer
         };
       }
       stage('luraph15:ext-miss', 'dedicated devirtualizer did not match this build');
+      }
       } else {
         stage('luraph15:ext-miss', 'time budget reached — lane skipped');
       }
@@ -1734,6 +1765,106 @@ function isJunkEngineOutput(outData, inLen) {
   } catch { return false; }
 }
 
+/**
+ * Canonical form used only to recognise an engine "rewrite" that is still the
+ * input verbatim: line-ending flips, whitespace/beautify changes and Lua
+ * decimal escapes re-padded with leading zeros (`\13` vs `\013`) are all
+ * value-equivalent, so they must count as a passthrough echo.
+ */
+export function echoCanonical(buf, shimLine = null) {
+  let s = Buffer.isBuffer(buf) ? buf.toString('latin1') : String(buf ?? '');
+  if (shimLine && s.startsWith(shimLine)) s = s.slice(shimLine.length);
+  return s
+    .replace(/\r\n?/g, '\n')
+    .replace(/\\([0-9]{1,3})/g, (_, d) => `\\${String(Number(d) & 0xff).padStart(3, '0')}`)
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * Accuracy gate for one engine candidate (v2.28.0). A candidate is accepted
+ * only when it is a real recovery:
+ *   • not a passthrough / near-passthrough echo of the input;
+ *   • not junk template expansion;
+ *   • binary outputs pass through as binary artifacts;
+ *   • text outputs must parse (verified) — a syntax-failed candidate is never
+ *     delivered as recovered source;
+ *   • a text output still reading ≥60% obfuscated at ~input size is the
+ *     obfuscated wrapper, not a peel.
+ * @returns {{ accept: boolean, kind?: string, reason?: string, post?: object,
+ *   verification?: object, binaryOutput?: boolean, residual?: object|null }}
+ */
+export function evaluateEngineCandidate(raw, {
+  working = null,
+  shimLine = null,
+  detectedId = null,
+  verifyLang = null,
+  inputLength = 0,
+  fileName = 'recovered.lua',
+} = {}) {
+  if (working && isPassthrough(raw, working, shimLine, detectedId)) {
+    return { accept: false, kind: 'echo', reason: 'output is a passthrough echo of the input' };
+  }
+  // Binary-output guard: unpacked native binaries (UPX etc.) cannot ride a
+  // text paste and have no parser — accept them directly.
+  const probe = raw.subarray(0, 4096);
+  let nuls = 0;
+  for (const b of probe) if (b === 0) nuls += 1;
+  const binaryOutput = nuls > probe.length * 0.05;
+  const post = binaryOutput ? { data: raw, passes: [] } : postprocessFile(fileName, raw);
+
+  // v2.10.0 junk-output gate (text candidates, AFTER post-processing —
+  // beautify can inflate a machine-grade template further, seen live on
+  // Hercules v1.6.x: 349 KB in → 232 KB engine out → 366 KB beautified at
+  // readability 10). Such output is the engine's runner template, not
+  // recovered code.
+  if (!binaryOutput && isJunkEngineOutput(post.data, inputLength)) {
+    return {
+      accept: false, kind: 'junk',
+      reason: `${post.data.length}B machine-grade expansion — rejected`,
+      post,
+    };
+  }
+
+  const verification = binaryOutput
+    ? { status: 'unverifiable', lang: 'binary', detail: 'binary output — no source parser' }
+    : verifyCode(post.data.toString('utf8'), { lang: verifyLang, filename: fileName });
+
+  if (!binaryOutput) {
+    if (verification.status === 'failed') {
+      return {
+        accept: false, kind: 'invalid',
+        reason: `syntax check failed — ${verification.detail}`,
+        post, verification,
+      };
+    }
+    if (verifyLang && verification.status !== 'verified') {
+      return {
+        accept: false, kind: 'unverified',
+        reason: `syntax check ${verification.status} — ${verification.detail}`,
+        post, verification,
+      };
+    }
+    let residual = null;
+    try {
+      residual = residualObfuscation(
+        post.data.toString('utf8'),
+        verifyLang === 'js' || /\.(?:m?js|cjs)$/i.test(fileName) ? 'js' : 'lua',
+      );
+    } catch { residual = null; }
+    if (inputLength && residual && residual.obfuscated && residual.confidence >= 60
+      && post.data.length >= inputLength * 0.9) {
+      return {
+        accept: false, kind: 'obfuscated',
+        reason: `output still reads ${residual.confidence}% obfuscated at ${post.data.length}B — not a real peel`,
+        post, verification, residual,
+      };
+    }
+    return { accept: true, post, verification, binaryOutput: false, residual };
+  }
+  return { accept: true, post, verification, binaryOutput: true };
+}
+
 function isPassthrough(outData, inBuffer, shimLine, detectedId) {
   try {
     if (outData.equals(inBuffer)) return true;
@@ -1741,6 +1872,9 @@ function isPassthrough(outData, inBuffer, shimLine, detectedId) {
       const stripped = outData.subarray(Buffer.byteLength(shimLine));
       if (stripped.equals(inBuffer)) return true;
     }
+    // Near-passthrough rewrite (legacy engine normalising \13 → \013 or line
+    // endings): value-equivalent content is still an echo, not a peel.
+    if (echoCanonical(outData, shimLine) === echoCanonical(inBuffer, null)) return true;
     // Still-obfuscated stub checks for families whose "extraction" can yield
     // the original wrapper (e.g. archives). The _0x flood alone is NOT enough:
     // a successfully deobfuscated file can still carry leftover hex parameter
@@ -1772,8 +1906,9 @@ function isPassthrough(outData, inBuffer, shimLine, detectedId) {
  *  harvest/static-peel tiers deliver real signal. */
 function sweepHitIsReal(outcome, inLen) {
   try {
+    if (!inLen) return true; // unknown input size — accept (downstream guards still apply)
     const sz = outcome.files?.[0]?.size ?? outcome.files?.[0]?.buffer?.length ?? 0;
-    if (!sz) return true; // unknown size — accept (downstream guards still apply)
+    if (!sz) return true; // unknown output size — accept
     return sz < inLen * 0.95;
   } catch { return true; }
 }
@@ -1811,8 +1946,17 @@ async function runLuaEngineRoute(inputPath, detected, stage, inLen = 0, deadline
     if (peelBudget >= 1_000) {
       stage('lua-peel', `targeted family ${fam}`);
       const a = await engine.luaPeel(inputPath, fam, { timeoutMs: peelBudget });
-      if (a.ok) return { ...a, how: `lua peel (${fam})` };
-      stage('lua-peel:miss', `exit ${a.exitCode}`);
+      // Targeted peel hits obey the same echo guard as the sweep: an engine
+      // "recovery" that comes back ~input-sized (e.g. the legacy 0.1.0 CLI
+      // only re-escaping decimal escapes) is not a real peel.
+      if (a.ok && sweepHitIsReal(a, inLen)) return { ...a, how: `lua peel (${fam})` };
+      if (a.ok) {
+        const sz = a.files?.[0]?.size ?? a.files?.[0]?.buffer?.length ?? 0;
+        stage('lua-peel:echo', `${fam} — output ${sz}B ≈ input ${inLen}B, not a real peel`);
+        if (a.workDir) await engine.cleanupWorkDir(a.workDir);
+      } else {
+        stage('lua-peel:miss', `exit ${a.exitCode}`);
+      }
     } else {
       stage('lua-peel:miss', 'time budget reached — lane skipped');
     }

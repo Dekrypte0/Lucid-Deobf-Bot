@@ -71,7 +71,7 @@ RUN chmod 0755 /app/bin/bypassx-deobf /app/bin/luraph-deob /app/bin/jte /app/ven
     && grep -q 'loadstring' /tmp/moonsec-smoke.lua \
     && rm -f /tmp/moonsec-smoke.luac /tmp/moonsec-smoke.lua \
     && node --input-type=module -e "import fs from 'node:fs'; import { liftFlatContainer } from './src/luraph-flat.js'; import { jteDecompile } from './src/jte-lift.js'; const lifted = liftFlatContainer(fs.readFileSync('/app/test/fixtures/luraph-v15.1-replica-trace-sample.lua')); const d = await jteDecompile(lifted.luac, { deobfuscate: true, flatten: true }); if (!d.ok || !/Hello, world/.test(d.code || '')) { console.error(d.note || 'flat lift smoke failed'); process.exit(1); }" \
-    && node --input-type=module -e "import('./src/luraph15-ext.js').then(({probeExtEngine}) => { const p = probeExtEngine(); if (!p.available) { console.error(p.reason); process.exit(1); } })" \
+    && node --input-type=module -e "import fs from 'node:fs'; import { probeExtEngine, runExtDeobf } from './src/luraph15-ext.js'; const p = probeExtEngine(); if (!p.available) { console.error('luraph ext probe failed:', p.reason); process.exit(1); } const r = await runExtDeobf(fs.readFileSync('test/fixtures/luraph-v15-closure-maker-sample.lua', 'utf8'), { timeoutMs: 120000, version: 'v15' }); if (!r || !/print\(\"hello\"\)/.test(r.code || '')) { console.error('luraph ext recovery smoke failed:', r && r.how); process.exit(1); }" \
     && node --input-type=module -e "import('./src/external-engines.js').then(({EXTERNAL_ENGINES, externalBlockReason}) => { const b = externalBlockReason(EXTERNAL_ENGINES.moonsec_v3); if (b) { console.error('moonsec_v3 unavailable:', b); process.exit(1); } })"
 ENV ENGINE_PATH=/app/bin/bypassx-deobf
 

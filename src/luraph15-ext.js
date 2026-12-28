@@ -35,36 +35,160 @@ const VENDOR_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..',
 const DEOB_JS = path.join(VENDOR_DIR, 'deob.js');
 
 let _probe = null;
+let _pythonCache = null;
 
-function findPython() {
-  for (const bin of ['python3', 'python']) {
-    try {
-      const r = spawnSync(bin, ['-V'], { encoding: 'utf8', timeout: 5000 });
-      if (r.status === 0) return bin;
-    } catch { /* try next */ }
+/** Run a tool synchronously with a hard timeout; never throws. */
+function runTool(bin, args, timeoutMs = 8_000) {
+  try {
+    const r = spawnSync(bin, args, { encoding: 'utf8', timeout: timeoutMs, windowsHide: true });
+    return {
+      ok: r.status === 0 && !r.error,
+      status: r.status,
+      stdout: (r.stdout || '').toString(),
+      stderr: (r.stderr || '').toString(),
+      error: r.error ? String(r.error.message || r.error) : null,
+    };
+  } catch (e) {
+    return { ok: false, status: null, stdout: '', stderr: '', error: String(e?.message || e) };
   }
-  return null;
 }
 
 /**
- * Availability probe — cached. Checks vendor files, exec bits and python3.
- * @returns {{ available: boolean, reason: string }}
+ * Resolve a runnable Python 3.10+ interpreter (honours PYTHON_BIN first).
+ * Absolute fallbacks cover minimal-PATH hosts (pm2/cron/containers) where
+ * python3 exists but is not on PATH.
+ * @returns {{ ok: boolean, bin: string|null, version?: string, error?: string }}
  */
-export function probeExtEngine() {
-  if (_probe) return _probe;
+export function resolvePython({ refresh = false } = {}) {
+  if (_pythonCache && !refresh) return _pythonCache;
+  const candidates = [];
+  if (process.env.PYTHON_BIN) candidates.push(process.env.PYTHON_BIN);
+  if (process.platform === 'win32') candidates.push('python', 'py', 'python3');
+  else candidates.push('python3', 'python', '/usr/bin/python3', '/usr/local/bin/python3', '/bin/python3');
+  let detail = 'python3 not found on PATH (need Python 3.10+ for the v15 harness)';
+  for (const bin of candidates) {
+    const r = runTool(bin, ['-c', 'import sys; sys.stdout.write("%d.%d.%d" % sys.version_info[:3])']);
+    if (!r.ok) {
+      if (r.error && /ENOENT|not found/i.test(r.error)) continue;
+      if (!r.stdout && !r.stderr && !r.error) continue;
+      detail = `${bin} is not a runnable Python (${(r.stderr || r.error || `exit ${r.status}`).trim().slice(0, 80)})`;
+      continue;
+    }
+    const m = /^(\d+)\.(\d+)\.(\d+)/.exec(r.stdout.trim());
+    if (!m) { detail = `${bin} did not report a Python version`; continue; }
+    const [major, minor, patch] = [Number(m[1]), Number(m[2]), Number(m[3])];
+    if (major < 3 || (major === 3 && minor < 10)) {
+      detail = `${bin} is Python ${major}.${minor}.${patch} (need 3.10+)`;
+      continue;
+    }
+    _pythonCache = { ok: true, bin, version: `${major}.${minor}.${patch}` };
+    return _pythonCache;
+  }
+  _pythonCache = { ok: false, bin: null, error: detail };
+  return _pythonCache;
+}
+
+/** Execute a trivial Lua script through a resolved Luau tool. */
+function checkLuauTool(kind, bin) {
+  if (!bin) return { ok: false, error: `no ${kind} binary resolved` };
+  let dir = null;
+  try {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bxext-probe-'));
+    const file = path.join(dir, 'probe.lua');
+    fs.writeFileSync(file, 'print("lucid-probe-ok")\n', { mode: 0o600 });
+    const r = runTool(bin, [file]);
+    const out = r.stdout || '';
+    if (!r.ok) {
+      const why = (r.error || r.stderr || out || `exit ${r.status}`).trim().replace(/\s+/g, ' ').slice(0, 100);
+      return { ok: false, error: `${kind} did not execute (${why})` };
+    }
+    if (kind === 'luau' && !out.includes('lucid-probe-ok')) {
+      return { ok: false, error: 'luau did not run a trivial script' };
+    }
+    if (kind === 'luau-ast' && !out.includes('"root"')) {
+      return { ok: false, error: 'luau-ast did not emit an AST' };
+    }
+    return { ok: true, bin };
+  } catch (e) {
+    return { ok: false, error: `${kind} probe failed: ${String(e?.message || e).slice(0, 80)}` };
+  } finally {
+    if (dir) { try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* tmp */ } }
+  }
+}
+
+/** Load the vendored CLI in --detect mode to prove it runs under this Node. */
+function checkVendorEngine() {
+  if (!fs.existsSync(DEOB_JS)) return { ok: false, error: 'vendored engine missing' };
+  let dir = null;
+  try {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bxext-probe-'));
+    const file = path.join(dir, 'probe.lua');
+    fs.writeFileSync(file, 'local x = 1\nprint(x)\n', { mode: 0o600 });
+    const r = runTool(process.execPath, [DEOB_JS, file, '--detect'], 15_000);
+    if (!r.ok) {
+      const why = (r.error || r.stderr || r.stdout || `exit ${r.status}`).trim().replace(/\s+/g, ' ').slice(0, 120);
+      return { ok: false, error: `vendored deob.js failed to load (${why})` };
+    }
+    return { ok: true };
+  } catch (e) {
+    return { ok: false, error: String(e?.message || e).slice(0, 100) };
+  } finally {
+    if (dir) { try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* tmp */ } }
+  }
+}
+
+/**
+ * Availability probe — cached. Checks the vendored CLI loads, that both Luau
+ * tools actually execute a trivial script/parse, and that a Python 3.10+
+ * interpreter is runnable. Distinguishes each failure in `reason`.
+ * @returns {{ available: boolean, reason: string, python: string|null,
+ *   pythonVersion: string|null, luau: string|null, luauAst: string|null }}
+ */
+export function probeExtEngine({ refresh = false } = {}) {
+  if (_probe && !refresh) return _probe;
+  const details = { python: null, pythonVersion: null, luau: null, luauAst: null };
   let reason = 'ok';
   try {
-    if (!fs.existsSync(DEOB_JS)) reason = 'vendored engine missing';
-    else if (!resolveLuauBinary('luau')) reason = 'no runnable luau runtime (set LUAU_BIN)';
-    else if (!resolveLuauBinary('luau-ast')) reason = 'no runnable luau-ast runtime (set LUAU_AST_BIN)';
-    else if (!findPython()) reason = 'python3 not available on host';
+    const vendor = checkVendorEngine();
+    if (!vendor.ok) {
+      reason = vendor.error;
+    } else {
+      const luau = resolveLuauBinary('luau');
+      const luauAst = resolveLuauBinary('luau-ast');
+      details.luau = luau || null;
+      details.luauAst = luauAst || null;
+      const lc = checkLuauTool('luau', luau);
+      if (!lc.ok) {
+        reason = luau ? lc.error : 'no runnable luau runtime (set LUAU_BIN)';
+      } else if (!luauAst) {
+        reason = 'no runnable luau-ast runtime (set LUAU_AST_BIN)';
+      } else {
+        const ac = checkLuauTool('luau-ast', luauAst);
+        if (!ac.ok) {
+          reason = ac.error;
+        } else {
+          const py = resolvePython({ refresh });
+          if (!py.ok) reason = py.error;
+          else { details.python = py.bin; details.pythonVersion = py.version; }
+        }
+      }
+    }
   } catch (e) {
-    reason = String(e.message || e).slice(0, 80);
+    reason = String(e?.message || e).slice(0, 100);
   }
-  _probe = { available: reason === 'ok', reason };
-  if (_probe.available) logger.info(null, '[luraph-ext] vendored Luraph v15 engine ready');
-  else logger.warn(null, `[luraph-ext] unavailable: ${reason}`);
+  _probe = { available: reason === 'ok', reason, ...details };
+  if (_probe.available) {
+    logger.info(null, `[luraph-ext] vendored Luraph v15 engine ready (python ${details.pythonVersion} at ${details.python})`);
+  } else {
+    logger.warn(null, `[luraph-ext] unavailable: ${reason}`);
+  }
   return _probe;
+}
+
+/** Test helper — drop cached probe / Python resolution results. */
+export function resetExtProbe() {
+  _probe = null;
+  _pythonCache = null;
 }
 
 /**
@@ -94,7 +218,11 @@ async function runExtPhase(sampleText, { timeoutMs = 150_000, version = 'v15', e
   try {
     const luau = resolveLuauBinary('luau');
     const luauAst = resolveLuauBinary('luau-ast');
-    const extraEnv = {};
+    const extraEnv = { PYTHONDONTWRITEBYTECODE: '1' };
+    // buildSandboxEnv strips PYTHON_BIN unless passed through extraEnv; the
+    // vendored pyenv.js honours it first, so the child always uses the exact
+    // interpreter the probe validated.
+    if (probe.python) extraEnv.PYTHON_BIN = probe.python;
     if (luau) extraEnv.LUAU_BIN = luau;
     if (luauAst) extraEnv.LUAU_AST_BIN = luauAst;
     const r = await spawnHardened(process.execPath, args, {

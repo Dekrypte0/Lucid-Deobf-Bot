@@ -22,6 +22,7 @@ import { kindLabel } from './notable.js';
 import { SERVICE_COMMANDS, serviceCommandLines, serviceUsageLine } from './service-catalog.js';
 import { CONFIG } from './config.js';
 import { prettyEngine } from './pretty.js';
+import { residualObfuscation } from './layers.js';
 
 export const BRAND = {
   color: 0x8b5cf6,
@@ -391,31 +392,107 @@ function v2TextBudgetLeft(c, maxTotal = 3700) {
   }
 }
 
+/**
+ * Classify a pipeline result for honest presentation (v2.28.0).
+ * "Full" is reserved for syntax-verified, non-fallback, non-binary output with
+ * no residual obfuscation signals. Everything else is surfaced as partial so
+ * constants / traces / binary artifacts / failed parses are never sold as clean
+ * recovered source.
+ */
+function classifyOutcome(result, filename) {
+  const how = String(result.how || '');
+  const note = String(result.partialNote || '');
+  const verification = result.verification || null;
+  const status = verification?.status || null;
+  const isBinary = Boolean(result.binaryOutput);
+  const staticPeel = Boolean(result.isFallback) || /^static peel/i.test(how)
+    || /static peel fallback/i.test(note);
+  const verifyFailed = status === 'failed';
+  const partialKind = Boolean(result.isPartial)
+    || /behaviour[- ]trace|constant harvest|payload inventory|disassembl|decrypt replay|behavioral opcode lifting|static factory|partial recovery|unlifted|stub/i.test(how)
+    || /payload inventory|key material|constant pool|constant inventory|not guaranteed|behaviour[- ]trace|statements recorded|bytecode artifact|partial recovery|only a partial|factory functions extracted|not reconstructed|probe suite/i.test(note);
+  let residual = null;
+  if (!isBinary && typeof result.code === 'string' && result.code.trim()) {
+    if (result.residual && typeof result.residual === 'object') {
+      residual = result.residual;
+    } else if (typeof result.residual === 'number') {
+      residual = { confidence: result.residual, obfuscated: result.residual >= 45 };
+    } else {
+      try {
+        const lang = /\.(?:m?js|cjs)$/i.test(String(result.codeName || filename || '')) ? 'js' : 'lua';
+        residual = residualObfuscation(result.code, lang);
+      } catch { residual = null; }
+    }
+  }
+  const residualConfidence = residual && Number.isFinite(residual.confidence) ? residual.confidence : 0;
+  const stillObfuscated = Boolean(residual && (residual.obfuscated ?? residualConfidence >= 45));
+  const unverified = !isBinary && status !== 'verified';
+  const reasons = [];
+  if (staticPeel) reasons.push('static peel fallback');
+  else if (verifyFailed) reasons.push('syntax check failed');
+  else if (isBinary) reasons.push('binary artifact — no readable source');
+  else if (partialKind) reasons.push('partial extraction (constants/trace)');
+  else if (stillObfuscated) reasons.push(`${residualConfidence}% obfuscated residual`);
+  else if (unverified) reasons.push('output not syntax-verified');
+  return {
+    partial: reasons.length > 0,
+    reasons, staticPeel, verifyFailed, isBinary, partialKind,
+    stillObfuscated, residual, residualConfidence, unverified, status,
+  };
+}
+
 export function successReply(result, paste, filename, sourceUrl, sourceNote) {
   const d = result.detected || {};
   const files = [];
-  // A static-peel fallback is an extraction of constants/payloads, not
-  // devirtualized source; present it as partial recovery so it is never
-  // mistaken for a clean deobfuscation.
-  const isFallback = Boolean(result.isFallback) || /^static peel/i.test(String(result.how || ''));
-  const card = container(isFallback ? BRAND.warn : BRAND.ok, (c) => {
-    brandHeader(c, isFallback ? '◐ Fallback Extraction (Partial)' : '✓ Deobfuscation Complete',
+  const outcome = classifyOutcome(result, filename);
+  const title = !outcome.partial
+    ? '✓ Deobfuscation Complete'
+    : outcome.staticPeel
+      ? '◐ Fallback Extraction (Partial)'
+      : outcome.verifyFailed
+        ? '⚠ Recovery Unverified (Partial)'
+        : outcome.isBinary
+          ? '◐ Partial Recovery (Binary Artifact)'
+          : '◐ Partial Recovery';
+  const tierValue = !outcome.partial
+    ? (TIER_LABEL[d.tier] || '◐ Partial Recovery')
+    : `◐ Partial Recovery (${outcome.reasons[0] || 'not complete source'})`;
+  const residualNote = outcome.stillObfuscated
+    ? `⚠ ${outcome.residualConfidence}% obfuscated residual — not clean source`
+    : null;
+  const readabilityRow = outcome.verifyFailed
+    ? null
+    : result.readability
+      ? (residualNote
+          ? { label: 'Readability', value: residualNote }
+          : { label: 'Readability', value: `**${result.readability.score}/100** (${result.readability.grade})` })
+      : (residualNote ? { label: 'Readability', value: residualNote } : null);
+  const honestyNote = outcome.verifyFailed
+    ? 'Output failed syntax verification — delivered as an unverified artifact, not as recovered source.'
+    : outcome.stillObfuscated && !/obfuscated/i.test(String(result.partialNote || ''))
+      ? `The delivered output still reads ${outcome.residualConfidence}% obfuscated — treat it as partial extraction, not clean source.`
+      : outcome.isBinary && !outcome.staticPeel
+        ? 'Binary artifact only — no readable source was recovered.'
+        : null;
+  const card = container(outcome.partial ? BRAND.warn : BRAND.ok, (c) => {
+    brandHeader(c, title,
       `${d.name || 'Unknown'}${d.version ? ` ${d.version}` : ''} · ${(result.stages || []).length} stages · ${((result.durationMs || 0) / 1000).toFixed(1)}s`, null);
     c.addSeparatorComponents(SEP());
     facts(c, [
       { label: 'Detected', value: `${d.name || 'Unknown'}${d.version ? ` ${d.version}` : ''} (**${d.confidence ?? 0}%**)` },
-      { label: 'Tier', value: isFallback ? '◐ Partial Recovery (static peel fallback)' : (TIER_LABEL[d.tier] || '◐ Partial Recovery') },
+      { label: 'Tier', value: tierValue },
       result.layerSummary ? { label: (result.layers || []).length > 1 ? 'Layers' : 'Stack', value: clamp(result.layerSummary, 180) } : null,
-      result.readability ? { label: 'Readability', value: `**${result.readability.score}/100** (${result.readability.grade})` } : null,
+      readabilityRow,
       verifiedFact(result.verification),
       { label: 'Output', value: `${fmtBytes(result.originalSize)} → ${fmtBytes(result.recoveredSize)}` },
       { label: 'Engine', value: result.engine?.version ? prettyEngine(result.engine.version) : 'core' },
       { label: 'Input', value: `${clamp(filename || result.codeName || 'file', 60)}${sourceUrl ? ' (link)' : ''}` },
       sourceUrl ? { label: 'Source', value: clamp(sourceUrl, 120) } : null,
     ]);
-    if (result.partialNote) {
+    if (result.partialNote || honestyNote) {
       c.addSeparatorComponents(SEP());
-      c.addTextDisplayComponents(T(`-# **Note** · ${clamp(result.partialNote, 600)}`));
+      if (result.partialNote) c.addTextDisplayComponents(T(`-# **Note** · ${clamp(result.partialNote, 600)}`));
+      if (honestyNote) c.addTextDisplayComponents(T(`-# ${clamp(honestyNote, 300)}`));
     }
 
     if (result.binaryOutput) {

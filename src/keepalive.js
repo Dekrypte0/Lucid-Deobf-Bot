@@ -18,6 +18,7 @@ import { probe as probeEngine } from './engine.js';
 import { describe as dbDescribe } from './db.js';
 import { handleDashboard, initDashboardContext } from './dashboard.js';
 import { prettyEngine } from './pretty.js';
+import { probeExtEngine } from './luraph15-ext.js';
 
 const startedAt = Date.now();
 const state = {
@@ -41,6 +42,20 @@ export function jobStats() {
   return { ...state.jobs, discordReady: state.discordReady };
 }
 
+function extStatus() {
+  try {
+    const p = probeExtEngine();
+    return {
+      available: p.available,
+      reason: String(p.reason || '').replace(/[<>&]/g, ''),
+      python: p.python || null,
+      pythonVersion: p.pythonVersion || null,
+    };
+  } catch {
+    return { available: false, reason: 'probe failed' };
+  }
+}
+
 function healthJson() {
   return {
     ok: true,
@@ -49,6 +64,7 @@ function healthJson() {
     uptimeS: Math.round((Date.now() - startedAt) / 1000),
     discordReady: state.discordReady,
     engine: state.engine,
+    luraphExt: extStatus(),
     db: dbDescribe(),
     jobs: {
       total: state.jobs.total,
@@ -83,6 +99,7 @@ a{color:#a78bfa}
 <div class="row"><span class="k">Status</span><span class="badge up">healthy</span></div>
 <div class="row"><span class="k">Discord</span>${h.discordReady ? '<span class="badge up">connected</span>' : '<span class="badge down">connecting…</span>'}</div>
 <div class="row"><span class="k">Engine</span>${h.engine.available ? `<span class="badge up">${prettyEngine(h.engine.version) || 'ready'}</span>` : '<span class="badge down">unavailable</span>'}</div>
+<div class="row"><span class="k">Luraph v15 ext</span>${h.luraphExt.available ? `<span class="badge up">ready${h.luraphExt.pythonVersion ? ` (py ${h.luraphExt.pythonVersion})` : ''}</span>` : `<span class="badge down">${h.luraphExt.reason || 'unavailable'}</span>`}</div>
 <div class="row"><span class="k">Version</span><span>v${h.version}</span></div>
 <div class="row"><span class="k">Uptime</span><span>${Math.floor(h.uptimeS / 60)}m ${h.uptimeS % 60}s</span></div>
 <div class="row"><span class="k">Jobs</span><span>${h.jobs.ok} ok / ${h.jobs.fail} failed (total ${h.jobs.total})</span></div>

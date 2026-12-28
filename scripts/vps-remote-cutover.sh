@@ -18,8 +18,11 @@ node "$APP/bin/prepare-engine.js" || echo "prepare-engine failed (bot will boot 
 
 # runtimes required by vendored family engines: .NET 8 for the MoonSec V3
 # devirtualizer / prebuilt .NET engines, Java for unluac.jar (PSU, 77fuscator,
-# MoonSec V3 fallback decompiler). Best-effort so cutover never aborts on it.
-if ! command -v dotnet >/dev/null 2>&1 || ! command -v java >/dev/null 2>&1; then
+# MoonSec V3 fallback decompiler), Python 3.10+ for the vendored Luraph v15
+# devirtualizer and pes-151 (without it the priority v15 lanes miss and real
+# v15 builds fall back to the generic engine). Best-effort so cutover never
+# aborts on it.
+if ! command -v dotnet >/dev/null 2>&1 || ! command -v java >/dev/null 2>&1 || ! command -v python3 >/dev/null 2>&1; then
   apt-get update -qq >/dev/null 2>&1 || true
 fi
 if ! command -v dotnet >/dev/null 2>&1; then
@@ -28,6 +31,12 @@ fi
 if ! command -v java >/dev/null 2>&1; then
   apt-get install -y -qq default-jre-headless >/dev/null 2>&1 || echo "default-jre-headless not installed (unluac decompiler degraded)"
 fi
+if ! command -v python3 >/dev/null 2>&1 || ! python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)' >/dev/null 2>&1; then
+  apt-get install -y -qq python3 >/dev/null 2>&1 || echo "python3 not installed (install Python 3.10+ for Luraph v15 ext/pes lanes)"
+fi
+python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)' >/dev/null 2>&1 \
+  && echo "python3 $(python3 -V 2>&1)" \
+  || echo "WARN: python3 >= 3.10 unavailable — Luraph v15 ext/pes lanes degraded"
 
 # (re)create the pm2 process so --env-file is guaranteed (Node 22 native env-file support)
 pm2 delete lucid-deobf 2>/dev/null || true
