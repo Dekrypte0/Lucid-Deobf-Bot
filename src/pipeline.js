@@ -698,7 +698,10 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
       if (route === 'ported' && !outcome.ok && outcome.portedNote) portedMissNote = outcome.portedNote;
       if (route === 'external' && !outcome.ok && outcome.portedNote) {
         portedMissNote = outcome.portedNote;
-        if (!externalMissNote && /not prepared|disabled|not on PATH/i.test(outcome.portedNote)) externalMissNote = outcome.portedNote;
+        // runExternalRoute only sets portedNote when the upstream engine was
+        // unavailable (missing runtime/binary) — always surface that reason in
+        // the fallback note instead of implying the sample failed to match.
+        if (!externalMissNote) externalMissNote = outcome.portedNote;
       }
 
       if (!outcome.ok) {

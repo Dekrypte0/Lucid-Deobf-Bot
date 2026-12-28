@@ -57,6 +57,7 @@ const tests = {
   successSource: () => successReply(successSample, { url: 'https://pastefy.app/abc', rawUrl: 'https://pastefy.app/abc/raw' }, 'x.lua', 'https://github.com/u/r/blob/main/x.lua', 'GitHub file'),
   successBinary: () => successReply({ ...successSample, binaryOutput: true, outputBuffer: Buffer.from([0x4d, 0x5a, 0x90]), code: '', codeName: 'unpacked.exe', verification: { status: 'unverifiable', lang: 'binary', detail: 'binary output' } }, null, 'packed.exe'),
   successPartial: () => successReply({ ...successSample, partialNote: 'Escrow build — string pool recovered.' }, { url: 'https://pastefy.app/abc', rawUrl: 'https://pastefy.app/abc/raw' }, 'x.lua'),
+  successFallback: () => successReply({ ...successSample, isFallback: true, how: 'static peel (Lua strings + payloads + structure)', partialNote: 'Best-effort static peel: constant inventory only.' }, null, 'x.lua'),
   successVerifyFailed: () => successReply({ ...successSample, verification: { status: 'failed', lang: 'lua', detail: '[string "verify"]:1: unexpected symbol' } }, null, 'x.lua'),
   failure: () => failureReply(failureSample, '.'),
   error: () => errorReply('Download failed', 'HTTP 404 for attachment'),

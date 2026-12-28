@@ -394,13 +394,17 @@ function v2TextBudgetLeft(c, maxTotal = 3700) {
 export function successReply(result, paste, filename, sourceUrl, sourceNote) {
   const d = result.detected || {};
   const files = [];
-  const card = container(BRAND.ok, (c) => {
-    brandHeader(c, '✓ Deobfuscation Complete',
+  // A static-peel fallback is an extraction of constants/payloads, not
+  // devirtualized source; present it as partial recovery so it is never
+  // mistaken for a clean deobfuscation.
+  const isFallback = Boolean(result.isFallback) || /^static peel/i.test(String(result.how || ''));
+  const card = container(isFallback ? BRAND.warn : BRAND.ok, (c) => {
+    brandHeader(c, isFallback ? '◐ Fallback Extraction (Partial)' : '✓ Deobfuscation Complete',
       `${d.name || 'Unknown'}${d.version ? ` ${d.version}` : ''} · ${(result.stages || []).length} stages · ${((result.durationMs || 0) / 1000).toFixed(1)}s`, null);
     c.addSeparatorComponents(SEP());
     facts(c, [
       { label: 'Detected', value: `${d.name || 'Unknown'}${d.version ? ` ${d.version}` : ''} (**${d.confidence ?? 0}%**)` },
-      { label: 'Tier', value: TIER_LABEL[d.tier] || '◐ Partial Recovery' },
+      { label: 'Tier', value: isFallback ? '◐ Partial Recovery (static peel fallback)' : (TIER_LABEL[d.tier] || '◐ Partial Recovery') },
       result.layerSummary ? { label: (result.layers || []).length > 1 ? 'Layers' : 'Stack', value: clamp(result.layerSummary, 180) } : null,
       result.readability ? { label: 'Readability', value: `**${result.readability.score}/100** (${result.readability.grade})` } : null,
       verifiedFact(result.verification),

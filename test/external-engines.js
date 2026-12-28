@@ -23,6 +23,8 @@ import {
 import { DOTNET_PROJECTS, stagedArtifactPath } from '../bin/prepare-external-engines.js';
 import { detectService, serviceById } from '../src/detect.js';
 import { SERVICE_COMMANDS, resolveForced } from '../src/service-catalog.js';
+import { buildSandboxEnv, spawnHardened } from '../src/security.js';
+import { successReply } from '../src/replies.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 let pass = 0;
@@ -175,6 +177,60 @@ await okAsync('MoonSec V3 pipeline delivers decompiled source, not the VM templa
   assert.match(r.code, /loadstring\(game:HttpGet\("https:\/\/pastebin\.com\/raw\/8gpSC0nZ"\)\)\(\)/);
   assert.ok(!/while\s+d\s*<\s*513/.test(r.code), 'raw VM prologue must not be delivered');
   assert.equal(r.verification.status, 'verified');
+});
+
+await okAsync('sandbox env preserves .NET host variables and rejects secrets', async () => {
+  const saved = {
+    root: process.env.DOTNET_ROOT,
+    roll: process.env.DOTNET_ROLL_FORWARD,
+    token: process.env.DISCORD_TOKEN,
+  };
+  try {
+    process.env.DOTNET_ROOT = '/usr/share/dotnet';
+    process.env.DOTNET_ROLL_FORWARD = 'LatestMajor';
+    process.env.DISCORD_TOKEN = 'must-not-leak';
+    const env = buildSandboxEnv();
+    assert.equal(env.DOTNET_ROOT, '/usr/share/dotnet');
+    assert.equal(env.DOTNET_ROLL_FORWARD, 'LatestMajor');
+    assert.equal(env.DISCORD_TOKEN, undefined);
+    const r = await spawnHardened(process.execPath, ['-e', 'process.stdout.write(process.env.DOTNET_ROLL_FORWARD || "")'], {
+      timeoutMs: 15_000, label: 'ext-test-env',
+      extraEnv: { DOTNET_ROLL_FORWARD: 'LatestMajor' },
+    });
+    assert.equal(r.code, 0);
+    assert.equal(r.stdout, 'LatestMajor');
+  } finally {
+    if (saved.root === undefined) delete process.env.DOTNET_ROOT; else process.env.DOTNET_ROOT = saved.root;
+    if (saved.roll === undefined) delete process.env.DOTNET_ROLL_FORWARD; else process.env.DOTNET_ROLL_FORWARD = saved.roll;
+    if (saved.token === undefined) delete process.env.DISCORD_TOKEN; else process.env.DISCORD_TOKEN = saved.token;
+  }
+});
+
+ok('Docker image ships the runtimes MoonSec V3 and Java decompilers need', () => {
+  const dockerfile = fs.readFileSync(path.join(VENDOR_EXTERNAL, '..', '..', 'Dockerfile'), 'utf8');
+  assert.match(dockerfile, /FROM mcr\.microsoft\.com\/dotnet\/runtime:8\.0/);
+  assert.match(dockerfile, /COPY --from=dotnet-runtime \/usr\/share\/dotnet \/usr\/share\/dotnet/);
+  assert.match(dockerfile, /default-jre-headless/);
+  assert.match(dockerfile, /DOTNET_ROOT=\/usr\/share\/dotnet/);
+  assert.match(dockerfile, /MoonsecDeobfuscator\.dll/);
+  assert.match(dockerfile, /chmod 0755[^]*moonsec\/lua\/lua5\.1/);
+});
+
+ok('static-peel fallback is labelled partial, never "Deobfuscation Complete"', () => {
+  const payload = successReply({
+    detected: { id: 'moonsec_v3', name: 'MoonSec V3', version: 'V3', confidence: 99, tier: 'full' },
+    isFallback: true,
+    how: 'static peel (Lua strings + payloads + structure)',
+    code: 'local STRINGS = {}',
+    codeName: 'recovered.lua',
+    stages: [], durationMs: 5, originalSize: 100, recoveredSize: 18,
+    verification: { status: 'verified', lang: 'lua', detail: 'Lua syntax OK' },
+    partialNote: 'Best-effort static peel: constant inventory only.',
+  }, null, 'sample.lua');
+  const json = JSON.stringify(payload.components.map((c) => (typeof c.toJSON === 'function' ? c.toJSON() : c)));
+  assert.match(json, /Fallback Extraction \(Partial\)/);
+  assert.match(json, /static peel fallback/);
+  assert.ok(!/Deobfuscation Complete/.test(json), 'fallback must not claim complete deobfuscation');
 });
 
 console.log(`\n${pass} passed, ${fail} failed`);

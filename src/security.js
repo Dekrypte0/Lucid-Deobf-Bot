@@ -21,6 +21,9 @@ const ENV_ALLOWLIST = new Set([
   'LANG', 'LC_ALL', 'LC_CTYPE', 'LANGUAGE',
   'TMPDIR', 'TEMP', 'TMP',
   'TZ', 'TERM',
+  // .NET host resolution for the vendored MoonSec V3 devirtualizer and the
+  // prebuilt .NET family engines. Neither variable is secret-shaped.
+  'DOTNET_ROOT', 'DOTNET_ROLL_FORWARD',
   'NO_NETWORK', 'BYPASSX_DEOBF_NO_NETWORK',
 ]);
 
@@ -80,6 +83,7 @@ process.once('SIGTERM', () => termHandler('SIGTERM'));
  */
 const EXTRA_ENV_ALLOWLIST = new Set([
   'PATH', 'LUAU_BIN', 'LUAU_AST_BIN', 'PYTHON_BIN', 'PYTHONDONTWRITEBYTECODE', 'DEOB_ROOT',
+  'DOTNET_ROOT', 'DOTNET_ROLL_FORWARD',
 ]);
 
 export function spawnHardened(binaryPath, args, { cwd, timeoutMs = 120_000, maxBuffer = 32 * 1024 * 1024, label = 'proc', killSignal = 'SIGKILL', extraEnv = null } = {}) {

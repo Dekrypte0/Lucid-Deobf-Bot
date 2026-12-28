@@ -16,6 +16,19 @@ chmod 600 "$APP/.env"
 # engine: idempotent — skips if var/engine/bypassx-deobf is already unpacked
 node "$APP/bin/prepare-engine.js" || echo "prepare-engine failed (bot will boot degraded; check ENGINE_URL egress)"
 
+# runtimes required by vendored family engines: .NET 8 for the MoonSec V3
+# devirtualizer / prebuilt .NET engines, Java for unluac.jar (PSU, 77fuscator,
+# MoonSec V3 fallback decompiler). Best-effort so cutover never aborts on it.
+if ! command -v dotnet >/dev/null 2>&1 || ! command -v java >/dev/null 2>&1; then
+  apt-get update -qq >/dev/null 2>&1 || true
+fi
+if ! command -v dotnet >/dev/null 2>&1; then
+  apt-get install -y -qq dotnet-runtime-8.0 >/dev/null 2>&1 || echo "dotnet-runtime-8.0 not installed (install .NET 8 manually for MoonSec V3)"
+fi
+if ! command -v java >/dev/null 2>&1; then
+  apt-get install -y -qq default-jre-headless >/dev/null 2>&1 || echo "default-jre-headless not installed (unluac decompiler degraded)"
+fi
+
 # (re)create the pm2 process so --env-file is guaranteed (Node 22 native env-file support)
 pm2 delete lucid-deobf 2>/dev/null || true
 pm2 start "$APP/src/index.js" --name lucid-deobf --time --cwd "$APP" --node-args="--env-file=$APP/.env"

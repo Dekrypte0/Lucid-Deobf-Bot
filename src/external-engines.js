@@ -16,6 +16,7 @@
  */
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -49,22 +50,49 @@ function runtime(name) {
   if (runtimeCache.has(name)) return runtimeCache.get(name);
   let found = null;
   if (name === 'dotnet') {
-    // The MoonSec V3 engine is a framework-dependent .NET 8 assembly.
-    // Check the installed runtimes rather than trusting `--version` alone.
-    try {
-      const r = spawnSync('dotnet', ['--list-runtimes'], {
-        encoding: 'utf8', timeout: 5_000, windowsHide: true,
-      });
-      const majors = [...String(r.stdout || '').matchAll(/Microsoft\.NETCore\.App\s+(\d+)\./g)]
-        .map((m) => Number(m[1]));
-      if (!r.error && r.status === 0 && majors.some((v) => v >= 8)) found = 'dotnet';
-    } catch { /* no .NET runtime */ }
+    // The MoonSec V3 engine is a framework-dependent .NET 8 assembly and the
+    // prebuilt family engines are .NET 8 apps. Check the installed runtimes
+    // rather than trusting `--version` alone, and also probe standard install
+    // locations so a service/launcher with a minimal PATH still finds dotnet.
+    const candidates = [process.env.DOTNET_EXE, 'dotnet'];
+    if (process.platform === 'win32') {
+      const pf = process.env.ProgramFiles || 'C:\\Program Files';
+      const pf86 = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
+      candidates.push(
+        path.join(pf, 'dotnet', 'dotnet.exe'),
+        path.join(pf86, 'dotnet', 'dotnet.exe'),
+        path.join(os.homedir(), '.dotnet', 'dotnet.exe'),
+        process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, 'Microsoft', 'dotnet', 'dotnet.exe') : null,
+      );
+    } else {
+      candidates.push(
+        '/usr/share/dotnet/dotnet',
+        '/usr/lib/dotnet/dotnet',
+        '/usr/local/share/dotnet/dotnet',
+        '/opt/dotnet/dotnet',
+        // Default target of Microsoft's dotnet-install.sh as root/user.
+        path.join(os.homedir(), '.dotnet', 'dotnet'),
+      );
+    }
+    for (const cmd of new Set(candidates.filter(Boolean))) {
+      try {
+        const r = spawnSync(cmd, ['--list-runtimes'], {
+          encoding: 'utf8', timeout: 5_000, windowsHide: true,
+        });
+        const majors = [...String(r.stdout || '').matchAll(/Microsoft\.NETCore\.App\s+(\d+)\./g)]
+          .map((m) => Number(m[1]));
+        if (!r.error && r.status === 0 && majors.some((v) => v >= 8)) { found = cmd; break; }
+      } catch { /* try next candidate */ }
+    }
     runtimeCache.set(name, found);
     return found;
   }
+  const javaHome = process.env.JAVA_HOME
+    ? path.join(process.env.JAVA_HOME, 'bin', process.platform === 'win32' ? 'java.exe' : 'java')
+    : null;
   const candidates = {
     python: process.platform === 'win32' ? ['python', 'py'] : ['python3', 'python'],
-    java: ['java'],
+    java: [javaHome, 'java'].filter(Boolean),
     luau: ['luau'],
     luaProbe: ['lua5.4', 'lua5.3', 'lua', 'texlua'],
   }[name] || [];
@@ -317,7 +345,7 @@ function needBlock(need) {
   if (need === 'java' && !runtime('java')) return 'Java runtime not on PATH (unluac.jar)';
   if (need === 'luau' && !runtime('luau')) return 'luau interpreter not on PATH';
   if (need === 'luaProbe' && !runtime('luaProbe')) return 'Lua runtime not on PATH (VM probe)';
-  if (need === 'dotnet' && !runtime('dotnet')) return '.NET runtime 8+ not on PATH';
+  if (need === 'dotnet' && !runtime('dotnet')) return '.NET runtime 8+ not found (PATH or standard install directory)';
   return null;
 }
 
@@ -452,6 +480,10 @@ async function decompileMoonsecBytecode(luacPath, runDir, timeoutMs, serviceId) 
     const budget = stepBudget();
     if (budget >= 500) {
       try {
+        // Git may check out the bundled Linux ELF without its execute bit
+        // (or a host may have unpacked it without modes); restore it before
+        // spawning so the last decompiler fallback actually runs.
+        if (process.platform !== 'win32') await fsp.chmod(luaBin, 0o755).catch(() => {});
         const r = await spawnHardened(luaBin, [decom, luacPath, outLua], {
           cwd: MOONSEC_V3_DIR,
           timeoutMs: budget,
@@ -504,7 +536,12 @@ export async function runExternal(serviceId, inputPath, {
       timeoutMs,
       maxBuffer: 64 * 1024 * 1024,
       label: `external:${serviceId}`,
-      extraEnv: { PYTHONDONTWRITEBYTECODE: '1' },
+      extraEnv: {
+        PYTHONDONTWRITEBYTECODE: '1',
+        // Lets a net8.0 framework-dependent engine start on hosts that only
+        // carry a newer major runtime (e.g. .NET 9/10) instead of failing.
+        DOTNET_ROLL_FORWARD: 'LatestMajor',
+      },
     });
     if (r.killed) return { ok: false, error: `${serviceId} external engine timed out`, how: activeLabel };
     if (r.code !== 0) {

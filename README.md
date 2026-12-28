@@ -259,7 +259,11 @@ node test/engine-legacy.js                      # 0.1.0 bot adapter + echo rejec
 Reference deployment (Ubuntu 22.04+/Debian 12+, node ≥ 22 from apt):
 
 ```bash
-apt-get install -y nodejs npm git ca-certificates cron
+apt-get install -y nodejs npm git ca-certificates cron python3 default-jre-headless
+# .NET 8 runtime is required by the vendored MoonSec V3 devirtualizer and the
+# prebuilt .NET family engines. Use your distro's dotnet-runtime-8.0 package or
+# Microsoft's installer: curl -fsSL https://dot.net/v1/dotnet-install.sh | bash -s -- --channel 8.0 --runtime dotnet
+apt-get install -y dotnet-runtime-8.0
 git clone https://github.com/Dekrypte0/Lucid-Deobf-Bot.git /opt/lucid-deobf
 cd /opt/lucid-deobf && npm ci --omit=dev && node bin/prepare-engine.js
 cp .env.example .env && nano .env      # DISCORD_TOKEN + CLIENT_ID (+ DATABASE_URL optional)
@@ -267,6 +271,10 @@ npm i -g pm2
 pm2 start src/index.js --name lucid-deobf --time --max-memory-restart 900M
 pm2 save && (crontab -l; echo '@reboot pm2 resurrect') | crontab -
 ```
+
+Without the .NET 8 runtime (or Java, which `unluac.jar` uses when `luadec` is
+not available) the MoonSec V3 lane reports unavailable and the bot would deliver
+the generic static-peel fallback instead of decompiled source.
 
 The keep-alive HTTP server listens on `PORT` (default 3000) and answers `/health`; the self-ping layer is Render-specific and disables itself when `PUBLIC_URL` is unset.
 

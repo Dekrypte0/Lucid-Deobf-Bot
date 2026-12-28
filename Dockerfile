@@ -17,17 +17,28 @@ COPY vendor/external/2zvh-luraph/src/resources src/resources
 WORKDIR /build/luraph/src/native
 RUN cargo build --locked --release
 
+# Supply the framework-dependent .NET 8 runtime required by the vendored
+# MoonSec V3 devirtualizer (MoonsecDeobfuscator.dll) and the prebuilt .NET
+# family engines. Without it the MoonSec V3 lane is skipped at runtime and
+# every sample falls through to the generic static peel.
+FROM mcr.microsoft.com/dotnet/runtime:8.0-bookworm-slim AS dotnet-runtime
+
 # Bot runtime and vendored family-specific adapters.
-FROM node:22-slim
-# The dedicated Luraph v15 recovery bridge invokes Python 3. Without it the
-# probe silently disables the working offline devirtualizer in production and
-# the request falls through to slow generic engines until the global timeout.
+FROM node:22-bookworm-slim
+# Python drives the Luraph v15 recovery bridge + MoonSec/V2 engines; Java runs
+# unluac.jar (PSU/77fuscator decompilation and the Linux MoonSec V3 decompiler
+# fallback). libicu72/libssl3 are the native dependencies of the copied .NET 8
+# runtime on Debian bookworm.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends python3 \
+    && apt-get install -y --no-install-recommends python3 default-jre-headless ca-certificates tar libicu72 libssl3 \
     && rm -rf /var/lib/apt/lists/*
+COPY --from=dotnet-runtime /usr/share/dotnet /usr/share/dotnet
+RUN ln -sf /usr/share/dotnet/dotnet /usr/bin/dotnet
 WORKDIR /app
 ENV NODE_ENV=production \
-    PYTHON_BIN=python3
+    PYTHON_BIN=python3 \
+    DOTNET_ROOT=/usr/share/dotnet \
+    DOTNET_ROLL_FORWARD=LatestMajor
 
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev --no-audit --no-fund --ignore-scripts
@@ -36,11 +47,20 @@ RUN node scripts/patch-fengari-luau.mjs
 COPY --from=engine-builder /build/engine/target/release/bypassx-deobf /app/bin/bypassx-deobf
 COPY --from=luraph-vm-builder /build/luraph/src/native/target/release/luraph-deob /app/bin/luraph-deob
 RUN chmod 0755 /app/bin/bypassx-deobf /app/bin/luraph-deob /app/vendor/external/2zvh-luraph/src/bin/linux-x86_64/luau /app/vendor/external/2zvh-luraph/src/bin/linux-x86_64/luau-ast \
+    /app/vendor/external/rex-deob/engines/moonsec/lua/lua5.1 \
     && /app/bin/bypassx-deobf --version \
     && /app/bin/luraph-deob --help >/dev/null \
     && test -f /app/vendor/external/2zvh-luraph/src/runtime/envlog.luau \
     && python3 --version \
-    && node --input-type=module -e "import('./src/luraph15-ext.js').then(({probeExtEngine}) => { const p = probeExtEngine(); if (!p.available) { console.error(p.reason); process.exit(1); } })"
+    && java -version \
+    && dotnet --list-runtimes \
+    && dotnet /app/vendor/external/rex-deob/engines/moonsec/bin/MoonsecDeobfuscator.dll --help >/dev/null \
+    && dotnet /app/vendor/external/rex-deob/engines/moonsec/bin/MoonsecDeobfuscator.dll -dev -i /app/test/fixtures/moonsec-v3-sample.lua -o /tmp/moonsec-smoke.luac >/dev/null \
+    && java -jar /app/vendor/external/rex-deob/engines/moonsec/unluac.jar --nodebug /tmp/moonsec-smoke.luac > /tmp/moonsec-smoke.lua \
+    && grep -q 'loadstring' /tmp/moonsec-smoke.lua \
+    && rm -f /tmp/moonsec-smoke.luac /tmp/moonsec-smoke.lua \
+    && node --input-type=module -e "import('./src/luraph15-ext.js').then(({probeExtEngine}) => { const p = probeExtEngine(); if (!p.available) { console.error(p.reason); process.exit(1); } })" \
+    && node --input-type=module -e "import('./src/external-engines.js').then(({EXTERNAL_ENGINES, externalBlockReason}) => { const b = externalBlockReason(EXTERNAL_ENGINES.moonsec_v3); if (b) { console.error('moonsec_v3 unavailable:', b); process.exit(1); } })"
 ENV ENGINE_PATH=/app/bin/bypassx-deobf
 
 # Node/Python/Java family engines are vendored; optional .NET binaries are
