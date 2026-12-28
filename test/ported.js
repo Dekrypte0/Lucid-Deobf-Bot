@@ -11,10 +11,15 @@ import assert from 'node:assert';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createRequire } from 'node:module';
 import { runPorted, portedFamilyFor, PORTED_FIRST, PORTED_FAMILIES } from '../src/ported.js';
 import { verifyCode } from '../src/validate.js';
 import { detectService } from '../src/detect.js';
 import { SERVICE_COMMANDS } from '../src/service-catalog.js';
+import { deobfuscate } from '../src/pipeline.js';
+import { successReply } from '../src/replies.js';
+
+const require = createRequire(import.meta.url);
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const fix = (name) => path.join(here, 'fixtures', 'ported', name);
@@ -31,14 +36,19 @@ async function okAsync(name, fn) {
 }
 
 console.log('ported: registry');
-ok('seven ported families registered (incl. WeAreDevs via Prometheus)', () => {
-  for (const id of ['clyde', 'luaobfuscator_com', 'prostone', 'ironveil', 'moonveil', 'prometheus', 'wearedevs']) {
+ok('eight ported families registered (incl. LeakD via Prostone, WeAreDevs via Prometheus)', () => {
+  for (const id of ['clyde', 'luaobfuscator_com', 'prostone', 'leakd', 'ironveil', 'moonveil', 'prometheus', 'wearedevs']) {
     assert.ok(portedFamilyFor(id), `${id} missing`);
     assert.ok(fs.existsSync(path.join(here, '..', 'vendor', 'omnidbf', 'deobfuscators', PORTED_FAMILIES[id].mod)), `${id} module missing on disk`);
   }
 });
-ok('PORTED_FIRST = {clyde, luaobfuscator_com, ironveil, prostone, wearedevs}', () => {
-  assert.deepStrictEqual([...PORTED_FIRST].sort(), ['clyde', 'ironveil', 'luaobfuscator_com', 'prostone', 'wearedevs']);
+ok('PORTED_FIRST = {clyde, ironveil, leakd, luaobfuscator_com, prostone, wearedevs}', () => {
+  assert.deepStrictEqual([...PORTED_FIRST].sort(), ['clyde', 'ironveil', 'leakd', 'luaobfuscator_com', 'prostone', 'wearedevs']);
+});
+ok('LeakD ported family is marked partial with an honest note', () => {
+  const fam = portedFamilyFor('leakd');
+  assert.strictEqual(fam.partial, true);
+  assert.match(fam.partialNote, /partial ast\/vm lift/i);
 });
 ok('unknown family -> null', () => {
   assert.strictEqual(portedFamilyFor('luraph'), null);
@@ -125,8 +135,12 @@ await okAsync('real WeAreDevs fixtures recover the original programs', async () 
   // The upstream Prometheus deobfuscator can leave a goto targeting a label
   // inside a sibling branch; verifyCode grades that honestly (not "verified"),
   // so the contract here is the recovered program text, not a clean parse.
+  // v2.30.0: the vendored jumps.js referenced undefined constants, so the
+  // jump clean/pull pass threw and the goto/label mess was left in the output.
+  // With the fix the large sample must come out syntax-verified and label-free.
   const v2 = verifyCode(r2.output, { lang: 'lua', filename: 'wearedevs2.lua' });
-  assert.ok(typeof v2.status === 'string' && v2.status.length > 0);
+  assert.strictEqual(v2.status, 'verified', `large output not parseable: ${v2.detail}`);
+  assert.doesNotMatch(r2.output, /\bgoto\b|::[A-Za-z_]/);
 });
 
 console.log('ported: Prostone (Prometheus-derived AST+VM pipeline)');
@@ -149,6 +163,51 @@ await okAsync('non-Prostone input never invents output (clean fail or optimizer 
 await okAsync('nonexistent module path reports a bridge error', async () => {
   const r = await runPorted('clyde', '/nonexistent/input.lua', { timeoutMs: 30_000 });
   assert.ok(!r.ok);
+});
+await okAsync('large WeAreDevs sample lifts clean through Prostone (jumps.js fix)', async () => {
+  const big = path.join(here, 'fixtures', 'thirdparty', 'wearedevs-obf2.lua');
+  const r = await runPorted('prostone', big, { timeoutMs: 60_000 });
+  assert.ok(r.ok, `miss: ${r.error}`);
+  assert.match(r.output, /GetService\("Players"\)/);
+  const v = verifyCode(r.output, { lang: 'lua', filename: 'prostone-wearedevs2.lua' });
+  assert.strictEqual(v.status, 'verified', `output not parseable: ${v.detail}`);
+  assert.doesNotMatch(r.output, /\bgoto\b|::[A-Za-z_]/);
+});
+
+console.log('ported: vendored pattern engine (interp/patterns.js)');
+ok('pattern captures + position captures resolve (MAX_CAPS / UNFINISHED fix)', () => {
+  const patterns = require('../vendor/omnidbf/deobfuscators/ProstoneDeobf/src/interp/patterns.js');
+  const m = patterns.find('key=value42', '(%a+)=(%w+)');
+  assert.ok(m, 'pattern must match');
+  assert.deepStrictEqual(m.captures, ['key', 'value42']);
+  const pos = patterns.find('abc', '()b()');
+  assert.ok(pos, 'position capture must match');
+  assert.deepStrictEqual(pos.captures, [2, 3]);
+  const u = patterns.find('x=1', '(%a+)=(%d+)');
+  assert.deepStrictEqual(u.captures, ['x', '1']);
+  const g = patterns.find('abc123def456', '(%d+)');
+  assert.deepStrictEqual(g.captures, ['123']);
+});
+
+console.log('ported: LeakD (Prostone AST+VM partial lift)');
+await okAsync('LeakD-branded build routes to the Prostone lift and stays honestly partial', async () => {
+  const weak = fs.readFileSync(path.join(here, 'fixtures', 'prometheus-weak-obf.lua'), 'utf8');
+  const buffer = Buffer.from('-- This File Was Obfuscated By LeakD V.1.0.7 | discord.gg/qteAQmfJmP\n' + weak);
+  const r = await deobfuscate({ buffer, filename: 'leakd-weak.lua' });
+  assert.strictEqual(r.ok, true);
+  assert.strictEqual(r.detected.id, 'leakd');
+  assert.match(r.how, /Prostone AST\+VM partial lift/);
+  assert.strictEqual(r.isPartial, true, 'LeakD lift must be flagged partial');
+  assert.match(r.partialNote, /Partial AST\/VM lift/i);
+  assert.strictEqual(r.verification?.status, 'verified', `lift not parseable: ${r.verification?.detail}`);
+  for (const marker of ['GetService', 'Players', 'LocalPlayer', 'WalkSpeed']) {
+    assert.ok(r.code.includes(marker), `decoded marker ${marker} missing`);
+  }
+  assert.ok(r.stages.some((s) => s.name === 'ported:hit'), 'Prostone lift lane must have run');
+  const payload = successReply(r, null, 'leakd-weak.lua');
+  const json = JSON.stringify(payload.components.map((c) => (typeof c.toJSON === 'function' ? c.toJSON() : c)));
+  assert.doesNotMatch(json, /Deobfuscation Complete/);
+  assert.match(json, /Partial Recovery/);
 });
 
 console.log('ported: MoonVeil (static-only port, dump runtime stubbed)');

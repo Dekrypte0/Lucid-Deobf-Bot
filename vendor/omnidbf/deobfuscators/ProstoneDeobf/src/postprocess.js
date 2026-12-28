@@ -258,9 +258,12 @@ function postprocess(code) {
   for (let i = 0; i < lines2.length; i++) {
     const t = lines2[i].trim();
 
-    const localMatch = t.match(/^local\s+(.+)/);
-    if (localMatch && !localMatch[1].includes('=')) {
-
+    // Lucid fix: only treat a bare `local a, b, c` identifier list as a
+    // removable declaration. `local function f(p1, ...)` also has no `=` and
+    // contains generic parameter tokens; truncating it to the used params
+    // deleted the function header and left the body dangling (syntax error).
+    const localMatch = t.match(/^local\s+(?!function\b)([A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*)\s*$/);
+    if (localMatch) {
       const names = localMatch[1].split(',').map(s => s.trim());
       const allGenericNames = names.filter(n => isGeneric(n));
       if (allGenericNames.length > 0) {

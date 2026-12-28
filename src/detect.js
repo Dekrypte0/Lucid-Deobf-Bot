@@ -418,7 +418,7 @@ export const SERVICES = [
     // branded header + discord invite must outrank the generic Prometheus
     // wrapper-shape score (40) for truthful attribution.
     id: 'leakd', name: 'LeakD', lang: 'lua', tier: TIER.PARTIAL, engineFamily: null,
-    versions: 'V.1.x (branded header; .leakd command — jailed VM harvest + static peel)',
+    versions: 'V.1.x (branded header; .leakd command — Prostone AST+VM partial lift, jailed VM harvest fallback)',
     indicators: [
       { re: /Obfuscated By LeakD\s*V?\.?\s*([\d.]+)/i, weight: 65, version: 1, label: 'LeakD version header' },
       { re: /discord\.gg\/qteAQmfJmP/i, weight: 45, label: 'LeakD discord invite' },

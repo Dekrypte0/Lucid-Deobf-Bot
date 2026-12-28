@@ -153,6 +153,16 @@ function isFile(p) {
 const REX_DEOB_DIR = path.join(VENDOR_EXTERNAL, 'rex-deob');
 const MOONSEC_V3_DIR = path.join(REX_DEOB_DIR, 'engines', 'moonsec');
 const LUADEC_EXE = path.join(REX_DEOB_DIR, 'tools', 'luadec.exe');
+const MOONSEC_LUA_BIN = path.join(MOONSEC_V3_DIR, 'lua', process.platform === 'win32' ? 'lua5.1.exe' : 'lua5.1');
+const MOONSEC_DECOMP = path.join(MOONSEC_V3_DIR, 'decom.lua');
+const UNLUAC_JARS = [path.join(MOONSEC_V3_DIR, 'unluac.jar'), UNLUAC_JAR];
+
+/** Is any bundled Lua 5.1 bytecode decompiler available on this host? */
+function hasLua51Decompiler() {
+  if (process.platform === 'win32' && isFile(LUADEC_EXE)) return true;
+  if (runtime('java') && UNLUAC_JARS.some(isFile)) return true;
+  return isFile(MOONSEC_LUA_BIN) && isFile(MOONSEC_DECOMP);
+}
 
 export function resolveMoonsecV3Dll() {
   const candidates = [
@@ -249,7 +259,8 @@ export const EXTERNAL_ENGINES = {
     label: '77fuscator static deobfuscator (Bytecoded1337, .NET 8)',
     kind: 'dotnet',
     artifact: 'deobfuscator',
-    needs: ['java'], // unluac.jar turns the recovered .luac into readable Lua
+    // No fixed Java dependency: the recovered .luac is decompiled with the
+    // first available bundled decompiler (luadec.exe → unluac.jar → decom.lua).
     plan: (dir, input, out) => ({
       cmd: resolveArtifact('deobfuscator'),
       args: [input, '-o', out, '--strings'],
@@ -269,9 +280,10 @@ export const EXTERNAL_ENGINES = {
       cwd: dir,
       output: out,
     }),
-    // Pure-Python static fallback (rex-deob vendored deobfhercules): runs
-    // when the CI-built .NET artifact is not prepared. No interpreter is
-    // invoked on the payload — it statically decodes the VM bytecode.
+    // Pure-Python static fallback (rex-deob vendored deobfhercules): handles
+    // the BytecodeEncoder / nested-VM flavors the .NET engine rejects. Runs
+    // when the .NET artifact is not prepared or when it declines the input.
+    // No interpreter is invoked on the payload — it statically decodes it.
     fallbackLabel: 'Hercules static decompiler (pure Python, deobfhercules)',
     fallbackNeeds: ['python'],
     fallbackPlan: (dir, input, out) => {
@@ -379,6 +391,9 @@ export function externalBlockReason(spec) {
     if (!externalFallbackBlockReason(spec)) return null;
     return `prebuilt ${spec.artifact} binary not prepared (run bin/prepare-external-engines.js)`;
   }
+  if (spec.decompile === true && !hasLua51Decompiler()) {
+    return 'no Lua 5.1 bytecode decompiler available (need bundled luadec.exe, Java + unluac.jar, or Lua 5.1 + decom.lua)';
+  }
   return null;
 }
 
@@ -405,22 +420,22 @@ async function readText(p) {
 }
 
 /**
- * Turn MoonSec V3 devirtualizer output into readable Lua source.
- * The engine writes Lua 5.1 bytecode (.luac); decompile it with the tools
- * bundled alongside the engine (luadec → unluac.jar → decom.lua), accepting
- * only substantive Lua source. Never returns the bytecode blob as source.
+ * Turn a devirtualizer's Lua 5.1 bytecode output into readable Lua source.
+ * Engines (MoonSec V3, 77fuscator) write a stock Lua 5.1 chunk; decompile it
+ * with the bundled tools (luadec → unluac.jar → decom.lua), accepting only
+ * substantive Lua source. Never returns the bytecode blob as source.
  */
-async function decompileMoonsecBytecode(luacPath, runDir, timeoutMs, serviceId) {
+async function decompileLua51Bytecode(luacPath, runDir, timeoutMs, serviceId, familyLabel = 'MoonSec V3') {
   let raw;
   try { raw = await fsp.readFile(luacPath); }
-  catch (e) { return { ok: false, error: `MoonSec V3 bytecode missing: ${String(e.message || e).slice(0, 160)}` }; }
-  if (!raw.length) return { ok: false, error: 'MoonSec V3 engine produced empty bytecode' };
+  catch (e) { return { ok: false, error: `${familyLabel} bytecode missing: ${String(e.message || e).slice(0, 160)}` }; }
+  if (!raw.length) return { ok: false, error: `${familyLabel} engine produced empty bytecode` };
   if (raw.length < 4 || !raw.subarray(0, 4).equals(LUA_BYTECODE_MAGIC)) {
     // Defensive: if the engine already emitted source, accept it only when it
     // is real Lua and not still the obfuscated VM wrapper.
     const text = cleanOutput(raw.toString('utf8'));
     if (hasSubstantiveLua(text)) return { ok: true, output: text };
-    return { ok: false, error: 'MoonSec V3 engine output is neither Lua bytecode nor Lua source' };
+    return { ok: false, error: `${familyLabel} engine output is neither Lua bytecode nor Lua source` };
   }
 
   const outLua = path.join(runDir, 'deobf.lua');
@@ -432,12 +447,15 @@ async function decompileMoonsecBytecode(luacPath, runDir, timeoutMs, serviceId) 
     failures.push(`${name} exit ${r?.code ?? 'n/a'}${msg ? `: ${msg.slice(0, 140)}` : ''}`);
   };
 
-  // 1) luadec (bundled Rust Windows build) — cleanest output.
+  // 1) luadec (bundled Rust Windows build) — cleanest output, survives some
+  //    chunks where unluac.jar throws (e.g. renamed globals in 77fuscator).
   if (process.platform === 'win32' && isFile(LUADEC_EXE)) {
-    const budget = stepBudget();
-    if (budget >= 500) {
+    for (const mode of ['--deobfuscate', '--decompile']) {
+      const budget = stepBudget();
+      if (budget < 500) break;
       try {
-        const r = await spawnHardened(LUADEC_EXE, ['--deobfuscate', luacPath, outLua], {
+        await fsp.rm(outLua, { force: true }).catch(() => {});
+        const r = await spawnHardened(LUADEC_EXE, [mode, luacPath, outLua], {
           cwd: runDir,
           timeoutMs: budget,
           maxBuffer: 64 * 1024 * 1024,
@@ -445,17 +463,14 @@ async function decompileMoonsecBytecode(luacPath, runDir, timeoutMs, serviceId) 
         });
         const text = await readText(outLua);
         if (r.code === 0 && hasSubstantiveLua(text)) return { ok: true, output: text };
-        noteFail('luadec', r);
-      } catch (e) { failures.push(`luadec: ${String(e?.message || e).slice(0, 140)}`); }
+        noteFail(`luadec ${mode}`, r);
+      } catch (e) { failures.push(`luadec ${mode}: ${String(e?.message || e).slice(0, 140)}`); }
     }
   }
 
   // 2) unluac.jar via Java.
   const java = runtime('java');
-  const jar = [
-    path.join(MOONSEC_V3_DIR, 'unluac.jar'),
-    UNLUAC_JAR,
-  ].find(isFile);
+  const jar = UNLUAC_JARS.find(isFile);
   if (java && jar) {
     const budget = stepBudget();
     if (budget >= 500) {
@@ -474,8 +489,8 @@ async function decompileMoonsecBytecode(luacPath, runDir, timeoutMs, serviceId) 
   }
 
   // 3) Bundled Lua 5.1 + decom.lua.
-  const luaBin = path.join(MOONSEC_V3_DIR, 'lua', process.platform === 'win32' ? 'lua5.1.exe' : 'lua5.1');
-  const decom = path.join(MOONSEC_V3_DIR, 'decom.lua');
+  const luaBin = MOONSEC_LUA_BIN;
+  const decom = MOONSEC_DECOMP;
   if (isFile(luaBin) && isFile(decom)) {
     const budget = stepBudget();
     if (budget >= 500) {
@@ -484,6 +499,7 @@ async function decompileMoonsecBytecode(luacPath, runDir, timeoutMs, serviceId) 
         // (or a host may have unpacked it without modes); restore it before
         // spawning so the last decompiler fallback actually runs.
         if (process.platform !== 'win32') await fsp.chmod(luaBin, 0o755).catch(() => {});
+        await fsp.rm(outLua, { force: true }).catch(() => {});
         const r = await spawnHardened(luaBin, [decom, luacPath, outLua], {
           cwd: MOONSEC_V3_DIR,
           timeoutMs: budget,
@@ -499,12 +515,20 @@ async function decompileMoonsecBytecode(luacPath, runDir, timeoutMs, serviceId) 
 
   return {
     ok: false,
-    error: `MoonSec V3 bytecode decompile failed${failures.length ? ` (${failures.join('; ').slice(0, 260)})` : ''}`,
+    error: `${familyLabel} bytecode decompile failed${failures.length ? ` (${failures.join('; ').slice(0, 260)})` : ''}`,
   };
 }
 
 /**
  * Run one upstream engine on `inputPath` in an isolated work directory.
+ *
+ * When an engine registers a fallback plan (e.g. Hercules: CI-built .NET
+ * primary + pure-Python rex-deob fallback), the fallback is used when the
+ * primary runtime/artifact is missing OR when the primary engine rejects the
+ * input. Some Hercules flavors are only understood by one of the two engines,
+ * so trying the fallback on primary failure recovers files that otherwise
+ * fell straight through to static peel.
+ *
  * @returns {Promise<{ok:true, output:string, how:string, meta?:object}
  *                 |{ok:false, error:string, how:string, unavailable?:boolean}>}
  */
@@ -514,87 +538,112 @@ export async function runExternal(serviceId, inputPath, {
 } = {}) {
   const spec = externalEngineFor(serviceId);
   if (!spec) return { ok: false, error: `no external engine for ${serviceId}`, how: 'external' };
+
   const block = externalBlockReason(spec);
-  // Fallback plan (e.g. pure-Python Hercules) when the primary runtime —
-  // typically a CI-built .NET artifact — is not prepared on this host.
-  const primaryMissing = spec.kind === 'dotnet' && !resolveArtifact(spec.artifact);
-  const useFallback = Boolean(primaryMissing && spec.fallbackPlan && !externalFallbackBlockReason(spec));
-  const activeLabel = useFallback ? (spec.fallbackLabel || spec.label) : spec.label;
-  if (block && !useFallback) return { ok: false, error: block, how: activeLabel, unavailable: true };
+  const primaryPrepared = !(spec.kind === 'dotnet' && !resolveArtifact(spec.artifact));
+  const fallbackBlock = spec.fallbackPlan ? externalFallbackBlockReason(spec) : 'no fallback engine registered';
+  const attempts = [];
+  if (!block && primaryPrepared) attempts.push({ kind: 'primary', label: spec.label, makePlan: spec.plan });
+  if (spec.fallbackPlan && !fallbackBlock) {
+    attempts.push({ kind: 'fallback', label: spec.fallbackLabel || spec.label, makePlan: spec.fallbackPlan });
+  }
+  if (!attempts.length) {
+    return { ok: false, error: block || 'external engine unavailable', how: spec.label, unavailable: true };
+  }
 
   const runDir = ensureVarDir(`jobs/${Date.now()}-${Math.random().toString(36).slice(2, 8)}-ext`);
   const input = path.join(runDir, 'input.lua');
   const out = path.join(runDir, 'out.txt');
   const t0 = Date.now();
+  let lastHow = attempts[0].label;
+  const failures = [];
   try {
     await fsp.copyFile(inputPath, input, fs.constants.COPYFILE_EXCL);
-    const plan = useFallback ? spec.fallbackPlan(runDir, input, out) : spec.plan(runDir, input, out);
-    if (!plan?.cmd) return { ok: false, error: `runtime missing for ${serviceId}`, how: activeLabel, unavailable: true };
-
-    const r = await spawnHardened(plan.cmd, plan.args, {
-      cwd: plan.cwd || runDir,
-      timeoutMs,
-      maxBuffer: 64 * 1024 * 1024,
-      label: `external:${serviceId}`,
-      extraEnv: {
-        PYTHONDONTWRITEBYTECODE: '1',
-        // Lets a net8.0 framework-dependent engine start on hosts that only
-        // carry a newer major runtime (e.g. .NET 9/10) instead of failing.
-        DOTNET_ROLL_FORWARD: 'LatestMajor',
-      },
-    });
-    if (r.killed) return { ok: false, error: `${serviceId} external engine timed out`, how: activeLabel };
-    if (r.code !== 0) {
-      const err = String(r.stderr || r.stdout || '').trim().split('\n').slice(-4).join(' | ').slice(0, 400);
-      return { ok: false, error: `${serviceId} external engine exit ${r.code}: ${err || 'no diagnostic'}`, how: activeLabel };
-    }
-
-    let output;
-    if (plan.output === 'stdout') {
-      output = cleanOutput(r.stdout);
-    } else {
-      let raw;
-      try { raw = await fsp.readFile(plan.output); }
-      catch (e) {
-        return { ok: false, error: `${serviceId} external engine wrote no output file: ${String(e.message || e).slice(0, 160)}`, how: activeLabel };
-      }
-      if (plan.decompile === 'moonsec') {
-        const dec = await decompileMoonsecBytecode(plan.output, runDir, timeoutMs, serviceId);
-        if (!dec.ok) return { ok: false, error: dec.error, how: activeLabel };
-        output = dec.output;
-      } else if (plan.decompile) {
-        const java = runtime('java');
-        if (!java) return { ok: false, error: 'Java runtime needed to decompile recovered .luac', how: activeLabel, unavailable: true };
-        const dec = await spawnHardened(java, ['-jar', UNLUAC_JAR, '--nodebug', plan.output], {
-          cwd: runDir,
-          timeoutMs: Math.min(timeoutMs, 60_000),
-          maxBuffer: 64 * 1024 * 1024,
-          label: `external:${serviceId}:unluac`,
-        });
-        if (dec.code !== 0 || !cleanOutput(dec.stdout).trim()) {
-          return { ok: false, error: `unluac failed on recovered bytecode: ${String(dec.stderr || '').slice(0, 200)}`, how: activeLabel };
-        }
-        output = cleanOutput(dec.stdout);
-      } else {
-        output = cleanOutput(raw.toString('utf8'));
-      }
-    }
-
-    if (!output.trim()) return { ok: false, error: `${serviceId} external engine produced empty output`, how: activeLabel };
-    // Reject comment-only placeholders (e.g. LuaObfuscator's "-- empty chunk")
-    // so they fall through to the next lane instead of being delivered as source.
-    if (!hasSubstantiveLua(output)) {
-      return { ok: false, error: `${serviceId} external engine produced only comment/placeholder output`, how: activeLabel };
-    }
     const inText = cleanOutput((await fsp.readFile(inputPath)).toString('utf8'));
-    if (output.trim() === inText.trim()) {
-      return { ok: false, error: `${serviceId} external engine returned input unchanged`, how: activeLabel };
+
+    for (let i = 0; i < attempts.length; i += 1) {
+      const attempt = attempts[i];
+      lastHow = attempt.label;
+      if (i > 0) await fsp.rm(out, { force: true }).catch(() => {});
+      const plan = attempt.makePlan(runDir, input, out);
+      if (!plan?.cmd) {
+        failures.push({ error: `runtime missing for ${serviceId}`, unavailable: true });
+        continue;
+      }
+
+      const r = await spawnHardened(plan.cmd, plan.args, {
+        cwd: plan.cwd || runDir,
+        timeoutMs,
+        maxBuffer: 64 * 1024 * 1024,
+        label: `external:${serviceId}`,
+        extraEnv: {
+          PYTHONDONTWRITEBYTECODE: '1',
+          // Lets a net8.0 framework-dependent engine start on hosts that only
+          // carry a newer major runtime (e.g. .NET 9/10) instead of failing.
+          DOTNET_ROLL_FORWARD: 'LatestMajor',
+        },
+      });
+      if (r.killed) { failures.push({ error: `${serviceId} external engine timed out` }); continue; }
+      if (r.code !== 0) {
+        const err = String(r.stderr || r.stdout || '').trim().split('\n').slice(-4).join(' | ').slice(0, 400);
+        failures.push({ error: `${serviceId} external engine exit ${r.code}: ${err || 'no diagnostic'}` });
+        continue;
+      }
+
+      let output;
+      if (plan.output === 'stdout') {
+        output = cleanOutput(r.stdout);
+      } else {
+        let raw;
+        try { raw = await fsp.readFile(plan.output); }
+        catch (e) {
+          failures.push({ error: `${serviceId} external engine wrote no output file: ${String(e.message || e).slice(0, 160)}` });
+          continue;
+        }
+        if (plan.decompile) {
+          const familyLabel = plan.decompile === 'moonsec' ? 'MoonSec V3' : serviceId;
+          const dec = await decompileLua51Bytecode(plan.output, runDir, timeoutMs, serviceId, familyLabel);
+          if (!dec.ok) { failures.push({ error: dec.error }); continue; }
+          output = dec.output;
+        } else {
+          output = cleanOutput(raw.toString('utf8'));
+        }
+      }
+
+      if (!output.trim()) { failures.push({ error: `${serviceId} external engine produced empty output` }); continue; }
+      // Reject comment-only placeholders (e.g. LuaObfuscator's "-- empty chunk")
+      // so they fall through to the next lane instead of being delivered as source.
+      if (!hasSubstantiveLua(output)) {
+        failures.push({ error: `${serviceId} external engine produced only comment/placeholder output` });
+        continue;
+      }
+      if (output.trim() === inText.trim()) {
+        failures.push({ error: `${serviceId} external engine returned input unchanged` });
+        continue;
+      }
+      if (output.length > maxOutBytes) {
+        failures.push({ error: `output ${output.length}B exceeds budget` });
+        continue;
+      }
+      logger.info({ serviceId, ms: Date.now() - t0, out: output.length, how: attempt.kind, upstream: spec.upstream }, 'external: hit');
+      return {
+        ok: true,
+        output,
+        how: attempt.label,
+        meta: { upstream: spec.upstream, engine: serviceId, path: attempt.kind },
+      };
     }
-    if (output.length > maxOutBytes) return { ok: false, error: `output ${output.length}B exceeds budget`, how: activeLabel };
-    logger.info({ serviceId, ms: Date.now() - t0, out: output.length, upstream: spec.upstream }, 'external: hit');
-    return { ok: true, output, how: activeLabel, meta: { upstream: spec.upstream, engine: serviceId } };
+
+    if (failures.length === 1) {
+      return { ok: false, error: failures[0].error, how: lastHow, ...(failures[0].unavailable ? { unavailable: true } : {}) };
+    }
+    const detail = failures
+      .map((f, idx) => `${attempts[idx]?.kind || 'attempt'}: ${f.error}`)
+      .join(' | ')
+      .slice(0, 600);
+    return { ok: false, error: detail, how: lastHow };
   } catch (e) {
-    return { ok: false, error: String(e?.message || e).slice(0, 300), how: activeLabel };
+    return { ok: false, error: String(e?.message || e).slice(0, 300), how: lastHow };
   } finally {
     await fsp.rm(runDir, { recursive: true, force: true }).catch(() => {});
   }

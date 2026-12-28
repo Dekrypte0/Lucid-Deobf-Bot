@@ -132,6 +132,26 @@ await okAsync('prepared Hercules .NET engine wins over the Python fallback', asy
   assert.match(r.output, /This file was deobfuscated by VX/);
 });
 
+await okAsync('Hercules falls back to pure-Python engine when .NET declines the flavor', async () => {
+  const spec = externalEngineFor('hercules');
+  if (!spec?.fallbackPlan || !resolveArtifact('HerculesDeobfuscator')) return; // primary absent → fallback covered elsewhere
+  if (externalBlockReason(spec)) return;
+  const sample = path.join(VENDOR_EXTERNAL, 'rex-deob', 'engines', 'hercules', 'test_samples', 'sample_BE.lua');
+  const r = await runExternal('hercules', sample, { timeoutMs: 60_000 });
+  assert.equal(r.ok, true, r.error || '');
+  assert.equal(r.how, spec.fallbackLabel);
+  assert.match(r.output, /Decompiled by deobfhercules/);
+  assert.match(r.output, /fnv1a_32/);
+  // The pipeline must surface the fallback recovery as verified source rather
+  // than dropping to static peel.
+  const { deobfuscate } = await import('../src/pipeline.js');
+  const p = await deobfuscate({ buffer: fs.readFileSync(sample), filename: 'sample_BE.lua' });
+  assert.match(p.how, /deobfhercules/);
+  assert.equal(p.verification?.status, 'verified');
+  assert.match(p.code, /fnv1a_32/);
+  assert.ok(!p.stages.some((s) => s.name === 'static-peel'), 'static peel must not run after fallback recovery');
+});
+
 await okAsync('unknown family runExternal returns ok:false', async () => {
   const r = await runExternal('not_a_real_family', path.join(here, 'fixtures', 'ported', 'clyde_sample.lua'));
   assert.equal(r.ok, false);
@@ -182,6 +202,35 @@ await okAsync('MoonSec V3 pipeline delivers decompiled source, not the VM templa
   assert.match(r.code, /loadstring\(game:HttpGet\("https:\/\/pastebin\.com\/raw\/8gpSC0nZ"\)\)\(\)/);
   assert.ok(!/while\s+d\s*<\s*513/.test(r.code), 'raw VM prologue must not be delivered');
   assert.equal(r.verification.status, 'verified');
+});
+
+await okAsync('77fuscator recovered .luac decompiles via luadec when unluac crashes', async () => {
+  const spec = externalEngineFor('77fuscator');
+  assert.ok(spec, '77fuscator engine must be registered');
+  // The bundled luadec.exe is a Windows build; only exercise the real engine
+  // when the artifact + decompiler are prepared on a Windows host.
+  if (process.platform !== 'win32' || externalBlockReason(spec)) return;
+  const sample = path.join(here, 'fixtures', 'thirdparty', 'customprometheus-obf.lua');
+  const r = await runExternal('77fuscator', sample, { timeoutMs: 60_000 });
+  assert.equal(r.ok, true, r.error || '');
+  assert.equal(r.how, spec.label);
+  assert.match(r.output, /print\(/);
+  assert.match(r.output, /hi/);
+  assert.ok(r.output.length < 400, `recovered source should be tiny, got ${r.output.length}B`);
+});
+
+await okAsync('77fuscator pipeline delivers lifted source, not the VM load-hook capture', async () => {
+  const spec = externalEngineFor('77fuscator');
+  if (process.platform !== 'win32' || externalBlockReason(spec)) return;
+  const { deobfuscate } = await import('../src/pipeline.js');
+  const sample = path.join(here, 'fixtures', 'thirdparty', 'customprometheus-obf.lua');
+  const r = await deobfuscate({ buffer: fs.readFileSync(sample), filename: 'customprometheus-obf.lua' });
+  assert.equal(r.detected?.id, '77fuscator');
+  assert.match(r.how, /77fuscator static deobfuscator/);
+  assert.equal(r.verification?.status, 'verified');
+  assert.match(r.code, /print\(/);
+  assert.ok(r.recoveredSize < 400, `expected tiny lifted source, got ${r.recoveredSize}B`);
+  assert.ok(!r.stages.some((s) => s.name === 'vm-lift'), 'vm-lift must not run after the external hit');
 });
 
 await okAsync('sandbox env preserves .NET host variables and rejects secrets', async () => {

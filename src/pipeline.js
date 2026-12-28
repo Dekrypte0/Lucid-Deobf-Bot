@@ -1602,7 +1602,10 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
         originalSize: buffer.length,
         recoveredSize: data.length,
         how: outcome.how || 'engine',
-        partialNote: luraphNote ? `${luraphNote}${budgetNote()}` : (budgetNote().trim() || undefined),
+        ...(outcome.isPartial ? { isPartial: true } : {}),
+        partialNote: luraphNote
+          ? `${luraphNote}${budgetNote()}`
+          : (outcome.partialNote ? `${outcome.partialNote}${budgetNote()}`.trim() : (budgetNote().trim() || undefined)),
         engine: await engine.probe(),
       };
     } finally {
@@ -2348,6 +2351,8 @@ async function runExternalRoute(inputPath, detected, stage, inLen = 0, deadline 
           ok: true,
           files: [{ name: 'deobfuscated.lua', buffer: Buffer.from(p.output, 'utf8') }],
           how: `${p.how} (ported)`,
+          isPartial: Boolean(pfb.partial),
+          partialNote: pfb.partialNote || null,
         };
       }
       stage('ported:miss', String(p.error || 'no recovery').slice(0, 160));
@@ -2418,6 +2423,8 @@ async function runPortedRoute(inputPath, detected, stage, inLen = 0, deadline = 
     ok: true,
     files: [{ name: 'deobfuscated.lua', buffer: Buffer.from(r.output, 'utf8') }],
     how: `${fam.how} (ported)`,
+    isPartial: Boolean(fam.partial),
+    partialNote: fam.partialNote || null,
   };
 }
 
@@ -2449,6 +2456,7 @@ async function tryPorted(inputPath, detected, stage, stages, t0, buffer, lang, d
     originalSize: buffer.length,
     recoveredSize: post.data.length,
     how: `${r.how} (ported, fallback)`,
+    ...(fam.partial ? { isPartial: true, partialNote: fam.partialNote } : {}),
     engine: await engine.probe(),
   };
 }
@@ -2489,7 +2497,7 @@ const FAMILY_WALL_NOTES = {
   dexfuscator: 'Dexfuscator v5.x uses call-wrapping and encoded constants. The static peel + jailed dumper run recover the readable constants and any load() chunks.',
   realvux: 'RealVux builds resolve stdlib names through byte-arithmetic at runtime. The jailed dumper replays that resolution and captures the decrypted chunks and pool.',
   lps: 'LPS builds use a Prometheus-lineage VM wrapper with LuaJIT-style numeric literals. The pipeline sweeps the Prometheus engine family, then the jailed dumper + static peel recover the readable layer.',
-  leakd: 'LeakD V.1.x wraps its payload in a Prometheus-lineage VMified wrapper with an encoded string pool. No LeakD-specific devirtualizer is vendored; the jailed VM harvest captures decrypted load() chunks or the string pool, and the static peel recovers every readable constant — recovered output is honestly labelled partial.',
+  leakd: 'LeakD V.1.x wraps its payload in a Prometheus-lineage VMified wrapper with an encoded string pool. The Prostone AST+VM pipeline lifts the wrapper structure (constant folding + hidden-constant resolution + dead-prelude pruning), and when that cannot parse or is rejected the jailed VM harvest captures decrypted load() chunks or the string pool and the static peel recovers the readable constants. No LeakD-specific devirtualizer is vendored, so recovered output is honestly labelled partial.',
   aqua: 'Aqua has no verified public byte signature or dedicated devirtualizer confirmed yet, so the .aqua command runs the generic Lua pipeline: engine peel, jailed VM harvest (decrypted load() chunks + string pool) and static peel. Any output is honestly labelled partial.',
   goofyscator_v11: 'GoofyScator V11+ uses a newer VM layout than the vendored 6-Pack devirtualizer, which only accepts V10. This build was routed to the best-effort lane (jailed VM harvest + static peel); recovered output is honestly labelled partial rather than a full devirtualization.',
   unluau: 'Unluau is a Luau bytecode decompiler, not an obfuscator. The input is compiled Luau bytecode (RSB1 container or raw chunk); drop Unluau.CLI(.exe) into deobfuscators/unluau/dist/ (or set UNLUAU_BIN) to decompile it to source. Without the binary the raw bytecode is attached honestly.',

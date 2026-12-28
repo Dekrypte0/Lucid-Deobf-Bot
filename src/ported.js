@@ -70,6 +70,18 @@ export const PORTED_FAMILIES = {
     deobf: 'prometheus:deobfuscate',
     how: 'Prometheus AST/VM deobfuscator (WeAreDevs lineage, LeakD, MIT)',
   },
+  // LeakD V.1.x wraps its payload in a Prometheus-lineage VM wrapper; the
+  // Prostone AST+VM pipeline resolves the constant-folding + hidden-constant
+  // layer and lifts the wrapper structure, but LeakD-specific decoder
+  // residuals (helper3/E calls) remain. Results are ALWAYS partial.
+  leakd: {
+    mod: 'ProstoneDeobf/src/index.js',
+    detect: null,
+    deobf: 'prostone:deobfuscate',
+    how: 'Prostone AST+VM partial lift (LeakD lineage)',
+    partial: true,
+    partialNote: 'Partial AST/VM lift of the LeakD wrapper: the Prostone pipeline folded the arithmetic/constant layer and lifted the wrapper structure, but LeakD-specific decoder residuals (helper3/E calls and runtime metatable arithmetic) remain in the output — treat it as readable partial source, not a full devirtualization.',
+  },
   ironveil: {
     mod: 'ironveil_deob.js',
     detect: 'detectIronveil',
@@ -85,7 +97,7 @@ export const PORTED_FAMILIES = {
 };
 
 /** Families the pipeline routes to the ported lifter FIRST (before engine). */
-export const PORTED_FIRST = new Set(['clyde', 'luaobfuscator_com', 'ironveil', 'prostone', 'wearedevs']);
+export const PORTED_FIRST = new Set(['clyde', 'luaobfuscator_com', 'ironveil', 'prostone', 'leakd', 'wearedevs']);
 
 export function portedFamilyFor(serviceId) {
   return serviceId ? PORTED_FAMILIES[serviceId] || null : null;

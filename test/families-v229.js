@@ -45,6 +45,7 @@ const { SERVICE_COMMANDS, resolveForced } = await import('../src/service-catalog
 const { jteBinaryPresent } = await import('../src/jte-lift.js');
 const {
   isUnluauInput, resolveUnluau, hasUnluau, unluauBinaryPresent, unluauStatus, unluauDecompile,
+  wrapImmediateFunctionCalls,
 } = await import('../src/unluau.js');
 
 let pass = 0;
@@ -240,6 +241,17 @@ await check('Unluau: resolver override + status shape + graceful absence', async
     assert.equal(miss.ok, false);
     assert.match(miss.note, /Unluau\.CLI/);
   }
+});
+
+await check('Unluau: immediate function-literal calls are parenthesized for valid Lua', async () => {
+  const src = 'print(function(arg1, arg2)\n   return arg1 + arg2\nend(1, 41), "hello")\n';
+  const fixed = wrapImmediateFunctionCalls(src);
+  assert.match(fixed, /print\(\(function\(arg1, arg2\)/);
+  assert.match(fixed, /end\)\(1, 41\)/);
+  const untouched = 'local s = "function(a) end(1)" -- function(b) end(2)\n';
+  assert.equal(wrapImmediateFunctionCalls(untouched), untouched, 'strings and comments must not be rewritten');
+  const named = 'local function f(x) return x end\n';
+  assert.equal(wrapImmediateFunctionCalls(named), named, 'named function declarations must not be wrapped');
 });
 
 await check('Unluau: mocked CLI decompile success + failure contract + temp cleanup', async () => {

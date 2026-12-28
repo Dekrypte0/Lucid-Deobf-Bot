@@ -411,6 +411,10 @@ function classifyOutcome(result, filename) {
   const partialKind = Boolean(result.isPartial)
     || /behaviour[- ]trace|constant harvest|payload inventory|disassembl|decrypt replay|behavioral opcode lifting|static factory|partial recovery|unlifted|stub/i.test(how)
     || /payload inventory|key material|constant pool|constant inventory|not guaranteed|behaviour[- ]trace|statements recorded|bytecode artifact|partial recovery|only a partial|factory functions extracted|not reconstructed|probe suite/i.test(note);
+  // A partial static AST/VM lift (e.g. LeakD via the Prostone pipeline) is not
+  // a constant dump: it carries lifted structure but still has wrapper
+  // residuals, so give it its own truthful reason label.
+  const partialLift = Boolean(result.isPartial) && /partial\s+(?:ast(?:\+vm|&vm)?\s+)?lift/i.test(`${how} ${note}`);
   // v2.29.0: Unluau decompiles compiled Luau bytecode (not source) — the
   // output is real Lua, but it is a decompilation that should be verified
   // against runtime semantics, so it is surfaced as partial, never "Complete".
@@ -436,6 +440,7 @@ function classifyOutcome(result, filename) {
   else if (verifyFailed) reasons.push('syntax check failed');
   else if (isBinary) reasons.push('binary artifact — no readable source');
   else if (bytecodeDecompiled) reasons.push('decompiled from bytecode — verify semantics');
+  else if (partialLift) reasons.push('partial AST/VM lift — wrapper residuals remain');
   else if (partialKind) reasons.push('partial extraction (constants/trace)');
   else if (stillObfuscated) reasons.push(`${residualConfidence}% obfuscated residual`);
   else if (unverified) reasons.push('output not syntax-verified');

@@ -6,6 +6,8 @@ const { walk, collect } = require('../lua/walk');
 const { diverges, divergesBlock } = require('../util/flow');
 
 const TAILS = 8;
+const TAIL_STATEMENTS = TAILS;
+const TAIL_NODES = 64;
 
 const LOOPS = new Set([Kind.While, Kind.Repeat, Kind.NumericFor, Kind.GenericFor]);
 const LOOP_KINDS = LOOPS;

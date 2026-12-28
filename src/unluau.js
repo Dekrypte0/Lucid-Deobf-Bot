@@ -84,6 +84,112 @@ export function hasUnluau() {
   return resolveUnluau() !== null;
 }
 
+/**
+ * Unluau emits calls on anonymous function literals without the parentheses
+ * Lua requires (`function(a) return a end(1)`), so the text fails syntax
+ * verification even though the decompilation itself is sound. This lexer-aware
+ * pass wraps such literals as `(function(a) return a end)(1)`, leaving strings,
+ * comments and everything else untouched. Returns the input unchanged when no
+ * literal is immediately called.
+ */
+export function wrapImmediateFunctionCalls(source) {
+  const s = String(source ?? '');
+  if (!/function\b/.test(s)) return s;
+  const tokens = [];
+  const n = s.length;
+  let i = 0;
+  const isWordStart = (c) => (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c === '_';
+  const isWord = (c) => isWordStart(c) || (c >= '0' && c <= '9');
+  const longBracket = (at) => {
+    // [=*[ opener → returns { eqs, bodyStart } or null
+    if (s[at] !== '[') return null;
+    let j = at + 1;
+    while (j < n && s[j] === '=') j += 1;
+    if (s[j] !== '[') return null;
+    return { eqs: j - at - 1, bodyStart: j + 1 };
+  };
+  const skipLongClose = (bodyStart, eqs) => {
+    const close = `]${'='.repeat(eqs)}]`;
+    const end = s.indexOf(close, bodyStart);
+    return end < 0 ? n : end + close.length;
+  };
+  while (i < n) {
+    const c = s[i];
+    if (c === ' ' || c === '\t' || c === '\n' || c === '\r' || c === '\f' || c === '\v') {
+      i += 1;
+      continue;
+    }
+    if (c === '-' && s[i + 1] === '-') {
+      const lb = longBracket(i + 2);
+      if (lb) { i = skipLongClose(lb.bodyStart, lb.eqs); continue; }
+      const nl = s.indexOf('\n', i + 2);
+      i = nl < 0 ? n : nl + 1;
+      continue;
+    }
+    if (c === '[') {
+      const lb = longBracket(i);
+      if (lb) { const end = skipLongClose(lb.bodyStart, lb.eqs); tokens.push({ type: 'string', start: i, end }); i = end; continue; }
+    }
+    if (c === '"' || c === "'" || c === '`') {
+      let j = i + 1;
+      while (j < n && s[j] !== c) {
+        if (s[j] === '\\') j += 1;
+        j += 1;
+      }
+      j = Math.min(n, j + 1);
+      tokens.push({ type: 'string', start: i, end: j });
+      i = j;
+      continue;
+    }
+    if (isWordStart(c)) {
+      let j = i + 1;
+      while (j < n && isWord(s[j])) j += 1;
+      tokens.push({ type: 'word', text: s.slice(i, j), start: i, end: j });
+      i = j;
+      continue;
+    }
+    if (c >= '0' && c <= '9') {
+      let j = i + 1;
+      while (j < n && /[0-9a-zA-Z_.]/.test(s[j])) j += 1;
+      tokens.push({ type: 'number', text: s.slice(i, j), start: i, end: j });
+      i = j;
+      continue;
+    }
+    tokens.push({ type: 'punct', text: c, start: i, end: i + 1 });
+    i += 1;
+  }
+
+  const inserts = [];
+  const OPENERS = new Set(['function', 'if', 'do']);
+  for (let k = 0; k < tokens.length; k += 1) {
+    const t = tokens[k];
+    if (t.type !== 'word' || t.text !== 'function') continue;
+    const next = tokens[k + 1];
+    if (!next || next.type !== 'punct' || next.text !== '(') continue; // named declaration, not a literal
+    let depth = 1;
+    let m = k + 1;
+    for (; m < tokens.length && depth > 0; m += 1) {
+      const u = tokens[m];
+      if (u.type !== 'word') continue;
+      if (OPENERS.has(u.text)) depth += 1;
+      else if (u.text === 'end') depth -= 1;
+    }
+    if (depth !== 0) continue;
+    const endTok = tokens[m - 1];
+    const after = tokens[m];
+    if (!after) continue;
+    const called = (after.type === 'punct' && (after.text === '(' || after.text === '{'))
+      || after.type === 'string';
+    if (!called) continue;
+    inserts.push([t.start, '('], [endTok.end, ')']);
+  }
+  if (!inserts.length) return s;
+  inserts.sort((a, b) => b[0] - a[0]);
+  let out = s;
+  for (const [at, text] of inserts) out = out.slice(0, at) + text + out.slice(at);
+  return out;
+}
+
 /** Alias mirroring jteBinaryPresent() naming. */
 export function unluauBinaryPresent() {
   return hasUnluau();
@@ -149,9 +255,13 @@ export async function unluauDecompile(buf, opts = {}) {
     if (!code.trim() && r.stdout) code = String(r.stdout).replace(/^\uFEFF/, '');
 
     if (r.code === 0 && code.trim().length >= 8 && hasSubstantiveLua(code)) {
+      // Unluau can emit immediate calls on function literals without the
+      // parentheses Lua needs — normalize so the decompiled source parses.
+      const repaired = opts.disassemble ? code : wrapImmediateFunctionCalls(code);
       return {
         ok: true,
-        code,
+        code: repaired,
+        repaired: repaired !== code,
         how: `Unluau.CLI bytecode decompiler${opts.disassemble ? ' (disassembly)' : ''}`,
       };
     }

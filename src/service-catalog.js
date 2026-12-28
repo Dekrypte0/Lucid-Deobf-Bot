@@ -230,8 +230,8 @@ export const SERVICE_COMMANDS = [
   },
   {
     cmd: 'leakd', name: 'LeakD',
-    blurb: 'LeakD V.1.x files (jailed VM harvest + static peel, honestly labelled partial)',
-    slash: 'Deobfuscate LeakD files or URLs (harvest + static peel)',
+    blurb: 'LeakD V.1.x files (Prostone AST+VM partial lift, harvest fallback, honestly labelled partial)',
+    slash: 'Deobfuscate LeakD files or URLs (AST partial lift + harvest fallback)',
     serviceId: 'leakd',
   },
   {
@@ -248,7 +248,7 @@ export const SERVICE_COMMANDS = [
   },
   {
     cmd: '77fuscator', name: '77fuscator (.NET 8)',
-    blurb: '77fuscator Deobfuscator (.NET 8 static engine + unluac)',
+    blurb: '77fuscator Deobfuscator (.NET 8 static engine + luadec/unluac)',
     slash: '77fuscator Deobfuscator (.NET 8 static engine)',
     serviceId: '77fuscator',
   },
