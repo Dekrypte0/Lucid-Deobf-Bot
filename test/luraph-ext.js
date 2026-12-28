@@ -86,6 +86,10 @@ test('full bot pipeline: unsupported v15 layout attempts jailed recovery then st
   assert.ok(result.code.length > 0, 'must return a nonempty fallback artifact');
   assert.ok(result.stages.some((s) => s.name === 'vm-lift'), 'unknown v15 layouts should still get a jailed VM recovery attempt');
   assert.ok(result.stages.some((s) => s.name === 'static-peel:hit'), 'a fallback artifact must still be sent when dynamic recovery misses');
+  // The priority v15 lane already ran (and missed) the offline ext engine;
+  // the generic harvest tier must not spawn it a second time.
+  const extAttempts = result.stages.filter((s) => s.name === 'luraph15:ext-attempt').length;
+  assert.equal(extAttempts, 1, `priority ext miss must not be retried by harvest (saw ${extAttempts} attempts)`);
 }, 30_000);
 
 test('linked terrorlua cf96 sample: full pipeline prefers pes lift over probe-suite trace', async () => {

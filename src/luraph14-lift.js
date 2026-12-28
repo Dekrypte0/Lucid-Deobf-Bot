@@ -26,6 +26,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { resolveLuauBinary } from './luraph-rust.js';
 
 const VENDOR_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'vendor', 'luraph-v15');
 const LUAAU_AST = path.join(VENDOR_DIR, 'bin', 'luau-ast');
@@ -1139,12 +1140,14 @@ function P_n(P) { return P.n; }
 
 /** Syntax-verify lifted code with the vendored luau-ast when available. */
 export function verifyLift(code) {
-  if (!fs.existsSync(LUAAU_AST)) return { ok: null, why: 'luau-ast missing' };
+  const astBin = resolveLuauBinary('luau-ast')
+    || (fs.existsSync(LUAAU_AST) ? LUAAU_AST : null);
+  if (!astBin) return { ok: null, why: 'luau-ast missing' };
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bxlift-'));
   const f = path.join(dir, 'lifted.lua');
   try {
     fs.writeFileSync(f, code, 'latin1');
-    const r = spawnSync(LUAAU_AST, [f], { timeout: 30000, maxBuffer: 64 * 1024 * 1024 });
+    const r = spawnSync(astBin, [f], { timeout: 30000, maxBuffer: 64 * 1024 * 1024 });
     return { ok: r.status === 0, stderr: (r.stderr || '').toString().slice(0, 400) };
   } catch (e) {
     return { ok: null, why: String(e && e.message || e) };

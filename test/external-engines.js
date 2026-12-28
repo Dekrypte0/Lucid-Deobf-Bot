@@ -83,6 +83,39 @@ ok('unknown family is rejected cleanly', () => {
   assert.equal(externalEngineFor('not_a_real_family'), null);
 });
 
+await okAsync('engines that need luau get the resolved runtime on PATH', async () => {
+  // MoonVeil's .NET engine shells out to `luau` found by scanning PATH. The
+  // bridge must resolve a runtime (explicit override, host PATH, then the
+  // vendored platform build) and expose its directory to the child process.
+  const id = '__luau_path_probe';
+  const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), 'bx-luau-path-'));
+  const probeScript = path.join(tmp, 'probe.cjs');
+  const script = [
+    "const { spawnSync } = require('node:child_process');",
+    "const fs = require('node:fs');",
+    "const r = spawnSync('luau', ['-h'], { encoding: 'utf8' });",
+    "if (r.error || r.status !== 0) { process.stderr.write(String((r.error && r.error.message) || r.stderr || 'luau failed')); process.exit(2); }",
+    "fs.writeFileSync(process.argv[2], 'local vendored_luau_on_path = true\\n');",
+  ].join('\n');
+  const plan = (dir, input, out) => ({ cmd: process.execPath, args: [probeScript, out], cwd: dir, output: out });
+  EXTERNAL_ENGINES[id] = {
+    upstream: 'test/luau-path-probe', label: 'luau PATH probe', kind: 'node',
+    needs: ['luau'], plan,
+  };
+  try {
+    await fsp.writeFile(probeScript, script);
+    const input = path.join(tmp, 'in.lua');
+    await fsp.writeFile(input, 'local x = 1\n');
+    const r = await runExternal(id, input, { timeoutMs: 30_000 });
+    if (r.unavailable && /luau interpreter not on PATH/.test(String(r.error || ''))) return; // no build for this platform
+    assert.equal(r.ok, true, r.error || 'luau PATH probe failed');
+    assert.match(r.output, /vendored_luau_on_path/);
+  } finally {
+    delete EXTERNAL_ENGINES[id];
+    await fsp.rm(tmp, { recursive: true, force: true });
+  }
+});
+
 ok('detection + service commands cover all wired families', () => {
   for (const id of Object.keys(EXTERNAL_ENGINES)) {
     assert.ok(serviceById(id), `detect.js missing ${id}`);

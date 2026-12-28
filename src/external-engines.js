@@ -24,6 +24,7 @@ import { CONFIG, ensureVarDir } from './config.js';
 import { logger } from './logger.js';
 import { spawnHardened } from './security.js';
 import { hasSubstantiveLua } from './validate.js';
+import { resolveLuauRuntime } from './py-vendor.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const VENDOR_EXTERNAL = path.join(ROOT, 'vendor', 'external');
@@ -87,13 +88,28 @@ function runtime(name) {
     runtimeCache.set(name, found);
     return found;
   }
+  if (name === 'luau') {
+    // Luau's CLI rejects --version (exit 1), so probe `-h` and accept the
+    // usage banner. Prefer an explicit override or `luau` on PATH, then the
+    // vendored platform-matched binary (MoonVeil's engine shells out to
+    // `luau`, which is shipped under vendor/external/2zvh-luraph).
+    const cands = [process.env.LUAU_BIN, 'luau', resolveLuauRuntime('luau')].filter(Boolean);
+    for (const bin of new Set(cands)) {
+      try {
+        const r = spawnSync(bin, ['-h'], { encoding: 'utf8', timeout: 5_000, windowsHide: true });
+        const out = `${r.stdout || ''}${r.stderr || ''}`;
+        if (!r.error && (r.status === 0 || /usage:/i.test(out))) { found = bin; break; }
+      } catch { /* try next */ }
+    }
+    runtimeCache.set(name, found);
+    return found;
+  }
   const javaHome = process.env.JAVA_HOME
     ? path.join(process.env.JAVA_HOME, 'bin', process.platform === 'win32' ? 'java.exe' : 'java')
     : null;
   const candidates = {
     python: process.platform === 'win32' ? ['python', 'py'] : ['python3', 'python'],
     java: [javaHome, 'java'].filter(Boolean),
-    luau: ['luau'],
     luaProbe: ['lua5.4', 'lua5.3', 'lua', 'texlua'],
   }[name] || [];
 
@@ -571,17 +587,27 @@ export async function runExternal(serviceId, inputPath, {
         continue;
       }
 
+      const extraEnv = {
+        PYTHONDONTWRITEBYTECODE: '1',
+        // Lets a net8.0 framework-dependent engine start on hosts that only
+        // carry a newer major runtime (e.g. .NET 9/10) instead of failing.
+        DOTNET_ROLL_FORWARD: 'LatestMajor',
+      };
+      // Engines that delegate to a Luau runtime (MoonVeil) locate `luau` by
+      // scanning PATH. Expose the resolved interpreter directory when it is a
+      // vendored binary instead of requiring it on the host PATH.
+      if ((spec.needs || []).includes('luau')) {
+        const luau = runtime('luau');
+        if (luau && path.isAbsolute(luau)) {
+          extraEnv.PATH = `${path.dirname(luau)}${path.delimiter}${process.env.PATH || ''}`;
+        }
+      }
       const r = await spawnHardened(plan.cmd, plan.args, {
         cwd: plan.cwd || runDir,
         timeoutMs,
         maxBuffer: 64 * 1024 * 1024,
         label: `external:${serviceId}`,
-        extraEnv: {
-          PYTHONDONTWRITEBYTECODE: '1',
-          // Lets a net8.0 framework-dependent engine start on hosts that only
-          // carry a newer major runtime (e.g. .NET 9/10) instead of failing.
-          DOTNET_ROLL_FORWARD: 'LatestMajor',
-        },
+        extraEnv,
       });
       if (r.killed) { failures.push({ error: `${serviceId} external engine timed out` }); continue; }
       if (r.code !== 0) {

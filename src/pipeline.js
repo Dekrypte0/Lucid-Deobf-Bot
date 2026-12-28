@@ -572,6 +572,10 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
       // static peel when nothing completes. Complete results return early
       // and never reach this.
       let luraphPartial = null;
+      // Tracks whether the priority v15 lane already ran the offline ext
+      // engine on this input. A miss is not retried later by tryHarvest (the
+      // duplicate run cost ~26s on large samples for the same empty result).
+      let luraphExtAttempted = false;
       const keepLuraphPartial = (cand) => {
         if (!cand?.code) return;
         if (!luraphPartial || (cand.functions || 0) > (luraphPartial.functions || 0)) {
@@ -903,6 +907,7 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
             // instead of a generic miss — essential on minimal VPS hosts.
             stage('luraph15:ext-miss', `unavailable: ${extProbe.reason}`);
           } else {
+          luraphExtAttempted = true;
           const ext = await runExtDeobf(working.toString('utf8'), {
             // Never let a slow/mismatched vendor phase monopolize the whole
             // request. Leave room for the bounded VM fallback and response.
@@ -1088,10 +1093,51 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
 
       const durationMs = Date.now() - t0;
       if (!outcome.ok || !outcome.files.length) {
+        // Luraph v10–v14 runtime-state devirtualizer: run the build's own VM
+        // inside the offline emulator with its deserializer / payload decoder
+        // / loadstring hooked (no hook sites → instant miss). This is the
+        // same lane the engine-output path uses, but reachable even when the
+        // generic engine only echoed the input (legacy/minimal engine builds).
+        if (lang === 'lua'
+          && (detected.id === 'luraph' || detected.id === 'tokrascript')
+          && !isLuraphV15Plus(detected.version)) {
+          const dev14Budget = laneBudget(60_000, 8_000);
+          if (dev14Budget >= 1_500) {
+            stage('luraph14:state-devirt', 'runtime-state capture — deserialized program + decoded payload + loadstring chunk');
+            let dev14 = null;
+            try {
+              const { runLuraph14Devirt } = await import('./luraph14.js');
+              dev14 = await runLuraph14Devirt(working.toString('latin1'), {
+                timeoutMs: dev14Budget,
+                version: detected.version || 'v14',
+              });
+            } catch (e) {
+              stage('luraph14:state-devirt:miss', String(e?.message || e).slice(0, 120));
+            }
+            if (dev14 && dev14.code && dev14.code.length > 200) {
+              stage('luraph14:state-devirt:hit', `${dev14.code.length} bytes — ${dev14.how}`);
+              return {
+                ok: true,
+                code: dev14.code,
+                binaryOutput: false,
+                outputBuffer: null,
+                codeName: 'devirtualized.lua',
+                detected, stages, durationMs: Date.now() - t0, lang,
+                verification: dev14.verification,
+                originalSize: buffer.length,
+                recoveredSize: dev14.code.length,
+                how: dev14.how,
+                partialNote: `Luraph ${detected.version || 'v14.x'} devirtualization: **the build's own VM was turned into the decompiler.** The payload VM ran inside the offline emulator with its deserializer, payload decoder and loadstring() hooked — the fully deserialized program (protos, opcode→handler maps, operand columns, constant pools) was dumped, the decoded payload binary captured from the build's own decoder, and the loadstring() chunk plus the lifted register-level program are delivered below with every decrypted pool string.${dev14.meta && dev14.meta.constants ? ` Constant pool: ${dev14.meta.constants.strings} strings, ${dev14.meta.constants.numbers} numeric constants.` : ''}`,
+                engine: await engine.probe(),
+              };
+            }
+            if (!dev14) stage('luraph14:state-devirt:miss', 'runtime-state capture produced nothing');
+          }
+        }
         // Last tier: jailed dynamic constant harvest (escrow builds decrypt
         // their string pool at VM init — capture it without running anything
         // outside the sandbox).
-        const h = await tryHarvest(inputPath, detected, lang, stage, stages, t0, buffer, filename, deadline);
+        const h = await tryHarvest(inputPath, detected, lang, stage, stages, t0, buffer, filename, deadline, { skipLuraphExt: luraphExtAttempted });
         if (h) {
           const note = budgetNote();
           return note ? { ...h, partialNote: `${h.partialNote || ''}${note}`.trim() } : h;
@@ -1209,7 +1255,7 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
       if (!picked) {
         // Every candidate was a passthrough echo — try the dynamic harvester.
         stage('passthrough-guard', 'all engine outputs identical to input');
-        const h = await tryHarvest(inputPath, detected, lang, stage, stages, t0, buffer, filename, deadline);
+        const h = await tryHarvest(inputPath, detected, lang, stage, stages, t0, buffer, filename, deadline, { skipLuraphExt: luraphExtAttempted });
         if (h) {
           const note = budgetNote();
           return note ? { ...h, partialNote: `${h.partialNote || ''}${note}`.trim() } : h;
@@ -1786,7 +1832,7 @@ export function isOpaqueLuaVmCandidate(buffer) {
   return numeric >= 100 && locals + shortAssignments >= 80 && (vmShape || numeric >= 300);
 }
 
-async function tryHarvest(inputPath, detected, lang, stage, stages, t0, inBuffer, filename, deadline = Infinity) {
+async function tryHarvest(inputPath, detected, lang, stage, stages, t0, inBuffer, filename, deadline = Infinity, { skipLuraphExt = false } = {}) {
   const eligible = (lang === 'lua' && HARVEST_ELIGIBLE.has(detected.id)) || lang === 'unknown';
   if (!eligible) return null;
   const knownLuraph15 = (detected.id === 'luraph' || detected.id === 'tokrascript') && isLuraphV15Plus(detected.version);
@@ -1794,7 +1840,7 @@ async function tryHarvest(inputPath, detected, lang, stage, stages, t0, inBuffer
   // source is still handled inside the dedicated offline emulator; this is a
   // family candidate, not a confident detector claim.
   const opaqueLuraphCandidate = detected.id === 'unknown' && isOpaqueLuaVmCandidate(inBuffer);
-  if (knownLuraph15 || opaqueLuraphCandidate) {
+  if ((knownLuraph15 && !skipLuraphExt) || opaqueLuraphCandidate) {
     stage('luraph15:ext-attempt', opaqueLuraphCandidate
       ? 'opaque Lua VM heuristic matched; trying dedicated offline v15 recovery'
       : 'dedicated offline v15 devirtualizer before generic VM capture');

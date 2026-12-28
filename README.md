@@ -43,7 +43,7 @@ Powered by the repo-owned BypassX Rust engine (`engine/`, v0.1.0 static Lua/Luau
 
 | Service | Versions | Status |
 | --- | --- | --- |
-| **MoonVeil** | v1.4.4 / 1.4.5 → 2.0.26 (latest) | vendored `prostone4/Moonveil-1.4.5-Deobfuscator` (.NET 10; opt-in with `EXTERNAL_DYNAMIC=1` + `luau`), static envelope peel (v2.24.0 port), jailed harvest |
+| **MoonVeil** | v1.4.4 / 1.4.5 → 2.0.26 (latest) | vendored `prostone4/Moonveil-1.4.5-Deobfuscator` (.NET 10; opt-in with `EXTERNAL_DYNAMIC=1`; bundled `luau` auto-resolved onto the engine's PATH), static envelope peel (v2.24.0 port), jailed harvest |
 | **77fuscator** | v0.4.7 → 0.6.1 (latest) | vendored `Bytecoded1337/77fuscatorDeobfuscator` (.NET 8 + luadec/unluac, `.77`); recovers a Lua 5.1 chunk and decompiles it even where `unluac.jar` crashes on renamed globals; auto pipeline + dynamic harvest |
 | **Xhider** | latest | vendored .NET 8 Xhider devirtualizer (`.xh`); MoonSec-style VM |
 | **GoofyScator** | V10 (vendored devirtualizer) / **V11+** (best-effort) | V10 runs the vendored 6-Pack devirtualizer (opt-in `EXTERNAL_DYNAMIC=1` + Lua runtime) + jailed harvest with executor-mock env; V11+ builds are reclassified to `goofyscator_v11` and routed to the honest best-effort lane (jailed harvest + static peel) because the vendored engine only accepts V10 layouts |
@@ -310,7 +310,7 @@ Render free services sleep after 15 idle minutes — three layers prevent that:
 | `ENGINE_PATH` | — | use a local engine binary instead |
 | `EXTERNAL_ENGINES_URL` | `external-engines-v1` release | CI-built .NET upstream engine archive |
 | `EXTERNAL_BIN_DIR` | `var/external-bin` | where prebuilt upstream binaries are unpacked |
-| `EXTERNAL_DYNAMIC` | unset (off) | enable upstream engines that probe a VM in a Lua/Luau interpreter (MoonVeil 1.4.5, GoofyScator) |
+| `EXTERNAL_DYNAMIC` | unset (off) | enable upstream engines that probe a VM in a Lua/Luau interpreter (MoonVeil 1.4.5 with the bundled Luau auto-detected, GoofyScator) |
 | `UNLUAU_BIN` / `UNLUAU_CLI` | — | explicit Unluau.CLI binary (`.exe` or `.dll`); otherwise looked up in `deobfuscators/unluau/dist/`, `vendor/external/unluau/`, `bin/` |
 | `MAX_UPLOAD_MB` | `10` | attachment cap |
 | `ENGINE_TIMEOUT_S` | `180` | per-run wall clock |
@@ -358,7 +358,7 @@ bridge (scrubbed env, isolated 0700 workdir, hard timeout, SIGKILL, no tokens):
 | [`nestedexpression/lua-deobfuscators`](https://github.com/nestedexpression/lua-deobfuscators) | GoofyScator `.goofy`, Hercules `.hcs`, IronBrew2 `.ib2`, LuaObfuscator.com `.lo`, obfuscator.io `.obfio`, Xhider `.xh` | Node.js + .NET 8 |
 | [`Bytecoded1337/77fuscatorDeobfuscator`](https://github.com/Bytecoded1337/77fuscatorDeobfuscator) | 77fuscator - `.77` | .NET 8 + bundled luadec (fallback: Java `unluac.jar` / Lua 5.1 `decom.lua`) |
 | [`nestedexpression/PSU-Deobfuscator`](https://github.com/nestedexpression/PSU-Deobfuscator) | PSU — `.psu` | Node.js + Java (`unluac.jar`) |
-| [`prostone4/Moonveil-1.4.5-Deobfuscator`](https://github.com/prostone4/Moonveil-1.4.5-Deobfuscator) | MoonVeil 1.4.5 / 2.x — `.mv` | .NET 10 + `luau` (opt-in, `EXTERNAL_DYNAMIC=1`) |
+| [`prostone4/Moonveil-1.4.5-Deobfuscator`](https://github.com/prostone4/Moonveil-1.4.5-Deobfuscator) | MoonVeil 1.4.5 / 2.x — `.mv` | .NET 10 + bundled `luau` (opt-in, `EXTERNAL_DYNAMIC=1`) |
 
 [`.github/workflows/build-external-engines.yml`](.github/workflows/build-external-engines.yml)
 builds the .NET engines on GitHub-hosted runners (Linux + Windows) and publishes

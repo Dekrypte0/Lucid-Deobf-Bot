@@ -34,9 +34,17 @@ import { spawnHardened } from './security.js';
 import { verifyCode } from './validate.js';
 import { logger } from './logger.js';
 import { liftVmProgram, verifyLift } from './luraph14-lift.js';
+import { resolveLuauBinary } from './luraph-rust.js';
 
 const VENDOR_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'vendor', 'luraph-v15');
-const LUAAU_BIN = path.join(VENDOR_DIR, 'bin', 'luau');
+
+// Resolve a runnable Luau binary for this platform: the vendored luraph-v15
+// copy is a Linux ELF, so on Windows the 2zvh win-x64 build (or LUAU_BIN) is
+// used. Falling back to the legacy path keeps POSIX hosts unchanged.
+function luauBin() {
+  return resolveLuauBinary('luau')
+    || (fs.existsSync(path.join(VENDOR_DIR, 'bin', 'luau')) ? path.join(VENDOR_DIR, 'bin', 'luau') : null);
+}
 
 const require = createRequire(import.meta.url);
 let _harnessMod = null;
@@ -52,9 +60,10 @@ function harnessMod() {
 
 export function probeLuraph14() {
   const hm = harnessMod();
+  const bin = luauBin();
   return {
-    available: Boolean(hm && fs.existsSync(LUAAU_BIN)),
-    reason: hm ? 'ok' : 'vendored harness/luau missing',
+    available: Boolean(hm && bin),
+    reason: hm ? (bin ? 'ok' : 'vendored luau binary missing') : 'vendored harness/luau missing',
   };
 }
 
@@ -342,6 +351,8 @@ function countNodes(nodes, order) {
 export async function runLuraph14Devirt(sampleText, { timeoutMs = 120_000, version = 'v14' } = {}) {
   const probe = probeLuraph14();
   if (!probe.available) return null;
+  const luauExe = luauBin();
+  if (!luauExe) return null;
   const hm = harnessMod();
   if (!hm || typeof hm.buildHarness !== 'function' || typeof hm.runOnce !== 'function') return null;
 
@@ -374,7 +385,7 @@ export async function runLuraph14Devirt(sampleText, { timeoutMs = 120_000, versi
     const built = hm.buildHarness(patched, cfg, {});
     await fs.promises.writeFile(hpath, built, 'latin1');
 
-    const r = await hm.runOnce(LUAAU_BIN, patched, cfg, hpath, Math.max(20, Math.floor(timeoutMs / 1000)), false, {});
+    const r = await hm.runOnce(luauExe, patched, cfg, hpath, Math.max(20, Math.floor(timeoutMs / 1000)), false, {});
     const body = r && r.body;
     if (!body) return null;
 
