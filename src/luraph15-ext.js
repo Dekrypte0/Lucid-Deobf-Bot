@@ -27,7 +27,7 @@ import { spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { spawnHardened } from './security.js';
-import { verifyCode, hasSubstantiveLua } from './validate.js';
+import { verifyCode, hasSubstantiveLua, isProbeOnlyTrace } from './validate.js';
 import { logger } from './logger.js';
 import { resolveLuauBinary } from './luraph-rust.js';
 
@@ -121,6 +121,12 @@ async function runExtPhase(sampleText, { timeoutMs = 150_000, version = 'v15', e
     // erred emulator run) are not recovered source — reject so the lane
     // falls through instead of advertising them as a devirtualization.
     if (!hasSubstantiveLua(code)) return null;
+    // Luraph's injected anti-analysis probes (throwaway Folder/ScreenGui/
+    // Path2D trees, empty task callbacks, signal touch tests) are not the
+    // payload: an emulator that aborts inside them leaves only probe code.
+    // Reject that trace so the caller tries pes / generic lanes instead of
+    // delivering the probe suite as source or as the kept partial.
+    if (isProbeOnlyTrace(code)) return null;
     const verification = verifyCode(code, { lang: 'lua', filename: 'luraph15-ext.lua' });
     if (verification.status !== 'verified') return null;
 

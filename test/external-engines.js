@@ -2,7 +2,7 @@
  * v2.26.0 suite — vendored upstream deobfuscator engine bridge.
  *
  * Covers:
- *   1. All seven upstream repositories are vendored and registered.
+ *   1. All eight upstream repositories are vendored and registered.
  *   2. Availability reporting + dynamic-engine gate + missing-binary handling.
  *   3. Hardened invocation of an actual engine (MoonSec V2 Python) on a
  *      non-family input returns a clean failure without crashing or leaking.
@@ -18,8 +18,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   EXTERNAL_ENGINES, EXTERNAL_FIRST, UPSTREAM_REPOS, VENDOR_EXTERNAL,
-  externalEngineFor, externalEngineStatus, externalBlockReason, runExternal,
+  externalEngineFor, externalEngineStatus, externalBlockReason, resolveArtifact, runExternal,
 } from '../src/external-engines.js';
+import { DOTNET_PROJECTS, stagedArtifactPath } from '../bin/prepare-external-engines.js';
 import { detectService, serviceById } from '../src/detect.js';
 import { SERVICE_COMMANDS, resolveForced } from '../src/service-catalog.js';
 
@@ -37,9 +38,9 @@ async function okAsync(name, fn) {
 
 console.log('external engines:');
 
-ok('all seven upstream repositories are vendored', () => {
+ok('all eight upstream repositories are vendored', () => {
   const repos = Object.values(UPSTREAM_REPOS);
-  assert.equal(repos.length, 7, 'all 7 upstream repos must be tracked');
+  assert.equal(repos.length, 8, 'all 8 upstream repos must be tracked');
   for (const { dir } of repos) {
     assert.ok(fs.statSync(path.join(VENDOR_EXTERNAL, dir)).isDirectory(), `${dir} missing`);
   }
@@ -103,6 +104,27 @@ ok('detection + service commands cover all wired families', () => {
   assert.equal(forced?.id, 'moonsec_v2');
 });
 
+ok('local .NET build catalog mirrors the publish workflow (4 projects)', () => {
+  assert.equal(DOTNET_PROJECTS.length, 4);
+  assert.equal(new Set(DOTNET_PROJECTS.map((p) => p.artifact)).size, 4);
+  const suffix = process.platform === 'win32' ? '.exe' : '';
+  for (const project of DOTNET_PROJECTS) {
+    assert.ok(fs.existsSync(path.join(VENDOR_EXTERNAL, project.csproj)), `${project.csproj} missing`);
+    const staged = stagedArtifactPath(project.artifact);
+    assert.equal(path.basename(staged), project.artifact + suffix);
+    assert.equal(path.basename(path.dirname(staged)), project.artifact);
+  }
+});
+
+await okAsync('prepared Hercules .NET engine wins over the Python fallback', async () => {
+  if (!resolveArtifact('HerculesDeobfuscator')) return; // not prepared on this host
+  const sample = path.join(VENDOR_EXTERNAL, 'rex-deob', 'engines', 'hercules', 'test_samples', 'sample_VM.lua');
+  const r = await runExternal('hercules', sample, { timeoutMs: 60_000 });
+  assert.equal(r.ok, true, r.error || '');
+  assert.equal(r.how, externalEngineFor('hercules').label);
+  assert.match(r.output, /This file was deobfuscated by VX/);
+});
+
 await okAsync('unknown family runExternal returns ok:false', async () => {
   const r = await runExternal('not_a_real_family', path.join(here, 'fixtures', 'ported', 'clyde_sample.lua'));
   assert.equal(r.ok, false);
@@ -126,6 +148,33 @@ await okAsync('MoonSec V2 Python engine runs hardened (success + clean error pat
   } finally {
     await fsp.rm(dir, { recursive: true, force: true });
   }
+});
+
+await okAsync('MoonSec V3 engine devirtualizes + decompiles to normal Lua source', async () => {
+  const spec = externalEngineFor('moonsec_v3');
+  assert.ok(spec, 'moonsec_v3 engine must be registered');
+  if (externalBlockReason(spec)) return; // .NET runtime absent on host
+  const sample = path.join(here, 'fixtures', 'moonsec-v3-sample.lua');
+  const r = await runExternal('moonsec_v3', sample, { timeoutMs: 60_000 });
+  assert.equal(r.ok, true, r.error || '');
+  assert.equal(r.how, spec.label);
+  const compact = r.output.replace(/\s+/g, ' ').trim();
+  assert.match(compact, /loadstring\(game:HttpGet\("https:\/\/pastebin\.com\/raw\/8gpSC0nZ"\)\)\(\)/);
+  assert.ok(!/protected with MoonSec/i.test(r.output), 'obfuscator watermark must not be in recovered source');
+  assert.ok(!/while\s+d\s*<\s*513/.test(r.output), 'raw VM prologue must not be returned as source');
+  assert.ok(r.output.length < 1000, `recovered source should be tiny, got ${r.output.length}B`);
+});
+
+await okAsync('MoonSec V3 pipeline delivers decompiled source, not the VM template', async () => {
+  if (externalBlockReason(externalEngineFor('moonsec_v3'))) return;
+  const { deobfuscate } = await import('../src/pipeline.js');
+  const sample = path.join(here, 'fixtures', 'moonsec-v3-sample.lua');
+  const r = await deobfuscate({ buffer: fs.readFileSync(sample), filename: 'moonsec-v3-sample.lua' });
+  assert.equal(r.ok, true);
+  assert.match(r.how, /MoonSec V3 static devirtualizer/);
+  assert.match(r.code, /loadstring\(game:HttpGet\("https:\/\/pastebin\.com\/raw\/8gpSC0nZ"\)\)\(\)/);
+  assert.ok(!/while\s+d\s*<\s*513/.test(r.code), 'raw VM prologue must not be delivered');
+  assert.equal(r.verification.status, 'verified');
 });
 
 console.log(`\n${pass} passed, ${fail} failed`);

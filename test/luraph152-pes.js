@@ -127,24 +127,38 @@ import { probePes152, runPes152, classifyPesOutput } from '../src/luraph152-pes.
   assert.equal(P.isLuraphV152Plus('v15.2'), true);
   assert.equal(P.isLuraphV152Plus('v15.10'), true);
   assert.equal(P.isLuraphV152Plus('v16'), true);
+  assert.equal(P.isLuraphV151Plus('v15.0'), false);
+  assert.equal(P.isLuraphV151Plus('v15.1'), true);
+  assert.equal(P.isLuraphV151Plus('v15.2'), true);
+  assert.equal(P.isLuraphV151Plus('v16'), true);
+  assert.equal(P.isLuraphV151Plus(null), false);
   assert.equal(P.isLuraphV14Minor('v14.10', 6, 99), true, 'two-digit minors belong to the 14x lane');
   assert.equal(P.isLuraphV14Minor('v14.3', 1, 3), true);
   assert.equal(P.isLuraphV14Minor('v14.4', 1, 3), false);
   console.log('ok - Luraph version gates generalize');
 }
 
-// 7. Hercules pure-Python fallback (rex-deob deobfhercules) runs when the
-//    .NET artifact is not prepared.
+// 7. Hercules: the prepared .NET binary is preferred when present; the
+//    pure-Python fallback (rex-deob deobfhercules) runs when it is not.
 {
-  const { runExternal, externalEngineFor, externalBlockReason } = await import('../src/external-engines.js');
+  const { runExternal, externalEngineFor, externalBlockReason, resolveArtifact } = await import('../src/external-engines.js');
   const herc = externalEngineFor('hercules');
   assert.ok(herc?.fallbackPlan, 'hercules must register a fallback plan');
   if (!externalBlockReason(herc)) {
-    const r = await runExternal('hercules', 'vendor/external/rex-deob/engines/hercules/test_samples/sample_calculator_maximum.lua', { timeoutMs: 60_000 });
-    assert.equal(r.ok, true, `hercules fallback failed: ${r.error || ''}`);
-    assert.match(r.output, /Decompiled by deobfhercules/);
+    if (resolveArtifact('HerculesDeobfuscator')) {
+      const r = await runExternal('hercules', 'vendor/external/rex-deob/engines/hercules/test_samples/sample_VM.lua', { timeoutMs: 60_000 });
+      assert.equal(r.ok, true, `hercules .NET engine failed: ${r.error || ''}`);
+      assert.equal(r.how, herc.label);
+      assert.match(r.output, /This file was deobfuscated by VX/);
+      assert.doesNotMatch(r.output, /Decompiled by deobfhercules/);
+    } else {
+      const r = await runExternal('hercules', 'vendor/external/rex-deob/engines/hercules/test_samples/sample_calculator_maximum.lua', { timeoutMs: 60_000 });
+      assert.equal(r.ok, true, `hercules fallback failed: ${r.error || ''}`);
+      assert.equal(r.how, herc.fallbackLabel);
+      assert.match(r.output, /Decompiled by deobfhercules/);
+    }
   }
-  console.log('ok - hercules python fallback');
+  console.log('ok - hercules primary/fallback');
 }
 
 // 8. Corpus-driven detection gaps (terrorlua/obfuscator-samples):

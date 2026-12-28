@@ -32,6 +32,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { spawnHardened } from './security.js';
 import { resolveLuauBinary, astValid, ensureExecutable } from './luraph-rust.js';
+import { isProbeOnlyTrace } from './validate.js';
 import { logger } from './logger.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -138,18 +139,30 @@ export async function runPes152(sampleText, {
   const probe = probePes152();
   if (!probe.available) return null;
 
+  // Below ~3s there is no room to spawn, trace and write a result; return
+  // immediately instead of launching a child that is guaranteed to be killed.
+  if (timeoutMs < 3_000) return null;
   const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'bx-pes152-'));
   const inputPath = path.join(dir, 'input.lua');
   const outputPath = path.join(dir, 'output.luau');
   await fsp.writeFile(inputPath, sampleText, { mode: 0o600 });
   const started = Date.now();
   try {
-    const totalS = Math.max(20, Math.floor(timeoutMs / 1000));
+    // pes's --timeout is enforced inside the child (deadline checks are not
+    // pre-emptive), and the child still needs a few seconds afterwards to
+    // write its trace/lift output and clean up. Give the child's own deadline
+    // a grace margin below the parent's wall-clock kill so a deadline-limited
+    // run can still produce its result instead of always being killed with
+    // nothing. The old formula (Math.max(20, ...)) also exceeded tiny parent
+    // budgets outright.
+    const GRACE_S = 5;
+    const totalS = Math.max(3, Math.floor((timeoutMs - 1_000) / 1000) - GRACE_S);
+    const budgetS = Math.min(totalS, Math.max(4, Math.floor(totalS * 0.4)));
     const args = [
       ENTRY, inputPath,
       '-o', outputPath,
       '--timeout', String(totalS),
-      '--budget', String(Math.max(10, Math.floor(totalS * 0.4))),
+      '--budget', String(budgetS),
       '--max-runs', '8',
       '--devirt-rounds', '200',
       '--fast',
@@ -193,6 +206,14 @@ export async function runPes152(sampleText, {
     const validated = await astValid(code);
     if (!validated) {
       logger.warn({ bytes: Buffer.byteLength(code), elapsedMs }, 'pes-152 output failed Luau AST validation');
+      return null;
+    }
+    // A behaviour trace that only contains Luraph's injected anti-analysis
+    // probe suite (Folder/ScreenGui/Frame/Path2D, empty task callbacks,
+    // signal touch tests) is not partial payload recovery — discard it so the
+    // pipeline falls through instead of keeping probe noise as the partial.
+    if (isProbeOnlyTrace(code)) {
+      logger.info({ bytes: Buffer.byteLength(code), elapsedMs }, 'pes-152 output is only the Luraph probe suite; discarding');
       return null;
     }
     const { complete, phase, functions, unlifted } = classifyPesOutput(code, diagnostics);

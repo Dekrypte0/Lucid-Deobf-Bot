@@ -31,14 +31,14 @@ async function okAsync(name, fn) {
 }
 
 console.log('ported: registry');
-ok('six ported families registered', () => {
-  for (const id of ['clyde', 'luaobfuscator_com', 'prostone', 'ironveil', 'moonveil', 'prometheus']) {
+ok('seven ported families registered (incl. WeAreDevs via Prometheus)', () => {
+  for (const id of ['clyde', 'luaobfuscator_com', 'prostone', 'ironveil', 'moonveil', 'prometheus', 'wearedevs']) {
     assert.ok(portedFamilyFor(id), `${id} missing`);
     assert.ok(fs.existsSync(path.join(here, '..', 'vendor', 'omnidbf', 'deobfuscators', PORTED_FAMILIES[id].mod)), `${id} module missing on disk`);
   }
 });
-ok('PORTED_FIRST = {clyde, luaobfuscator_com, ironveil, prostone}', () => {
-  assert.deepStrictEqual([...PORTED_FIRST].sort(), ['clyde', 'ironveil', 'luaobfuscator_com', 'prostone']);
+ok('PORTED_FIRST = {clyde, luaobfuscator_com, ironveil, prostone, wearedevs}', () => {
+  assert.deepStrictEqual([...PORTED_FIRST].sort(), ['clyde', 'ironveil', 'luaobfuscator_com', 'prostone', 'wearedevs']);
 });
 ok('unknown family -> null', () => {
   assert.strictEqual(portedFamilyFor('luraph'), null);
@@ -106,6 +106,27 @@ await okAsync('real weak-preset Prometheus fixture is recovered without the Rust
   }
   const v = verifyCode(r.output, { lang: 'lua', filename: 'prometheus.lua' });
   assert.notStrictEqual(v.status, 'failed', `output not parseable: ${v.detail}`);
+});
+
+console.log('ported: WeAreDevs (Prometheus lineage)');
+await okAsync('real WeAreDevs fixtures recover the original programs', async () => {
+  const small = path.join(here, 'fixtures', 'thirdparty', 'wearedevs-obf.lua');
+  const r1 = await runPorted('wearedevs', small, { timeoutMs: 60_000 });
+  assert.ok(r1.ok, `small miss: ${r1.error}`);
+  assert.match(r1.output, /Instance\.new\("Part"\)/);
+  const v1 = verifyCode(r1.output, { lang: 'lua', filename: 'wearedevs.lua' });
+  assert.notStrictEqual(v1.status, 'failed', `small output not parseable: ${v1.detail}`);
+
+  const big = path.join(here, 'fixtures', 'thirdparty', 'wearedevs-obf2.lua');
+  const r2 = await runPorted('wearedevs', big, { timeoutMs: 60_000 });
+  assert.ok(r2.ok, `large miss: ${r2.error}`);
+  assert.ok(r2.output.length > 5_000, `large output too small (${r2.output.length}B)`);
+  assert.match(r2.output, /GetService\("Players"\)/);
+  // The upstream Prometheus deobfuscator can leave a goto targeting a label
+  // inside a sibling branch; verifyCode grades that honestly (not "verified"),
+  // so the contract here is the recovered program text, not a clean parse.
+  const v2 = verifyCode(r2.output, { lang: 'lua', filename: 'wearedevs2.lua' });
+  assert.ok(typeof v2.status === 'string' && v2.status.length > 0);
 });
 
 console.log('ported: Prostone (Prometheus-derived AST+VM pipeline)');

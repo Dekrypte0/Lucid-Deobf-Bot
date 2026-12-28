@@ -1,10 +1,11 @@
 # Vendored upstream deobfuscator engines
 
-This directory carries source snapshots of the seven external deobfuscator
+This directory carries source snapshots of the eight external deobfuscator
 repositories wired into Lucid Deobf Bot via `src/external-engines.js`. They are
 kept verbatim (aside from excluding upstream `obj/`, `bin/`, `node_modules/`,
 sample corpora and test-only fixtures) so upstream credit and behavior remain
-intact. Prebuilt .NET binaries are produced by GitHub Actions, never committed.
+intact. Prebuilt .NET binaries are produced by GitHub Actions, never committed
+(except where upstream itself tracks the binaries, as below for `rex-deob`).
 
 | Directory | Upstream repository | Upstream author / license | Runtime | Build on GitHub |
 |---|---|---|---|---|
@@ -15,6 +16,16 @@ intact. Prebuilt .NET binaries are produced by GitHub Actions, never committed.
 | `77fuscator/` | `Bytecoded1337/77fuscatorDeobfuscator` | Bytecoded1337, MIT | .NET 8 + Loretta | yes (`deobfuscator.csproj`) |
 | `psu/` | `nestedexpression/PSU-Deobfuscator` | nestedexpression, no license file | Node.js + Java (`tools/unluac.jar`) | not needed (pure JS + bundled jar) |
 | `moonveil-145/` | `prostone4/Moonveil-1.4.5-Deobfuscator` | LeakD, MIT | .NET 10 + `luau` | yes (`MoonVeil.slnx`) |
+
+## `rex-deob` MoonSec V3 engine
+
+`rex-deob/` is a source snapshot of `Ryanabcraft/rex-deob`. Its
+`engines/moonsec/` MoonSec V3 devirtualizer (Lua 5.1 bytecode output) plus
+`tools/luadec.exe` / `unluac.jar` / `decom.lua` decompilers are wired as the
+`moonsec_v3` family in `src/external-engines.js` (static, requires .NET 8
+runtime; no payload interpreter). Upstream ships these binaries in its
+repository, so the vendored snapshot keeps them tracked the same way as
+`tools/luadec.exe` and the native `liblua54` runtimes.
 
 ## `6pack` sub-engines
 

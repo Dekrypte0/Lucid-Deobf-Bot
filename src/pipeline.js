@@ -290,6 +290,13 @@ export function isLuraphV152Plus(version) {
   return Boolean(v && (v.major > 15 || (v.major === 15 && v.minor >= 2)));
 }
 
+/** True for Luraph >= v15.1 — pes-151 lifts these layouts more reliably than
+ *  the older ext engine (which only traces some v15.1 builds). */
+export function isLuraphV151Plus(version) {
+  const v = parseLuraphVersion(version);
+  return Boolean(v && (v.major > 15 || (v.major === 15 && v.minor >= 1)));
+}
+
 /** True when version is Luraph v14.<minor in [lo,hi]>. */
 export function isLuraphV14Minor(version, lo, hi) {
   const v = parseLuraphVersion(version);
@@ -344,7 +351,12 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
       };
     }
 
-    const lang = guessLanguage(buffer);
+    let lang = guessLanguage(buffer);
+    // Heavily minified Lua VM wrappers can open with thousands of bytes of
+    // table/function definitions and no `then`/`end` in the head window, which
+    // makes the heuristic return 'unknown'. A confident Lua-family detection
+    // is stronger evidence than that head-only guess.
+    if (lang === 'unknown' && detection.best?.service?.lang === 'lua') lang = 'lua';
 
     // ---- AntiTamper V2: static defuse tier (v2.15.0) ------------------------
     // Kill switches (LPH_CRASH / LPH_PRECHECK validators, fingerprint-gated
@@ -489,14 +501,17 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
         } else {
           stage('luraph15:rustvm-miss', 'time budget reached — lane skipped');
         }
-        // v15.2 layout (outer factory + maker returning the VM closure
-        // directly) is what pes-151 targets; the v15.1-era engines above
-        // miss it. For v15.2 run pes BEFORE the older ext engine; for
-        // v15/v15.1 keep ext first and use pes only as a bounded fallback.
-        // Each engine runs at most once here, sized by the remaining budget.
-        const isV152 = isLuraphV152Plus(detected.version);
+        // pes-151 lifts both the v15.2 layout (outer factory + maker returning
+        // the VM closure directly) and real v15.1 builds that the older ext
+        // engine only traces. Run pes BEFORE ext for v15.1+; for v15.0 keep
+        // the faster ext engine first and use pes when ext only produces a
+        // trace/incomplete result. Each engine runs at most once here, sized
+        // by the remaining budget.
+        const preferPes = isLuraphV151Plus(detected.version);
         const remainingMs = () => deadline - Date.now();
+        let pesTried = false;
         const tryPes152 = async () => {
+          pesTried = true;
           const pesBudget = laneBudget(70_000, 10_000);
           if (pesBudget < 2_000) {
             stage('luraph15:pes-miss', 'time budget reached — lane skipped');
@@ -539,7 +554,7 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
           }
           return null;
         };
-        if (isV152) {
+        if (preferPes) {
           const pesHit = await tryPes152();
           if (pesHit) return pesHit;
         }
@@ -555,6 +570,13 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
             version: detected.version,
           });
           if (ext?.code) {
+            // An ext trace/incomplete result is only a partial recovery; let
+            // pes-151 try for a real CFG+SSA lift before accepting it.
+            const extPartial = ext.phase === 'trace' || ext.complete === false;
+            if (extPartial && !pesTried) {
+              const pesHit = await tryPes152();
+              if (pesHit) return pesHit;
+            }
             stage('luraph15:ext-hit', `${ext.code.length} bytes — ${ext.how}`);
             const post = postprocessFile('recovered.lua', Buffer.from(ext.code, 'utf8'));
             return {
@@ -580,7 +602,7 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
         } else {
           stage('luraph15:ext-miss', 'time budget reached — lane skipped');
         }
-        if (!isV152 && remainingMs() > 45_000) {
+        if (!pesTried && remainingMs() > 45_000) {
           // v15/v15.1 layouts the ext engine missed sometimes still lift in
           // pes-151 (different vmmap/driver generation). Bounded, once.
           const pesHit = await tryPes152();
@@ -1233,7 +1255,7 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
 
 function pickRoute(detected, lang, buffer) {
   if (detected.id === 'pyarmor') return 'pyarmor';
-  // v2.26.0: the seven upstream engines in vendor/external/ take the first
+  // v2.26.0: the eight upstream engines in vendor/external/ take the first
   // shot for their own families; a miss falls through to the ported lifter,
   // Rust engine, jailed harvest and static peel.
   if (EXTERNAL_FIRST.has(detected.id)) return 'external';
@@ -1645,6 +1667,12 @@ function isPassthrough(outData, inBuffer, shimLine, detectedId) {
       const flood = (head4k.match(/_0x[0-9a-f]{4,}/g) || []).length;
       if (flood >= 30 && outData.length >= inBuffer.length * 0.9) return true;
     }
+    // MoonSec V3 engine output that still carries the watermark / VM prologue
+    // is the protected wrapper, not decompiled source.
+    if (detectedId === 'moonsec_v3') {
+      if (/protected with MoonSec\s*V?3/i.test(head4k)) return true;
+      if (/while\s+[A-Za-z_]\w*\s*<\s*\d+\s+do\s+[A-Za-z_]\w*\s*=\s*[A-Za-z_]\w*\s*\+/.test(head4k)) return true;
+    }
     return false;
   } catch {
     return false;
@@ -1730,7 +1758,7 @@ async function runLuaEngineRoute(inputPath, detected, stage, inLen = 0, deadline
 }
 
 // ---- upstream external engine routes (v2.26.0) -------------------------------
-// Seven vendored upstream repositories in vendor/external/, invoked through
+// Eight vendored upstream repositories in vendor/external/, invoked through
 // src/external-engines.js -> spawnHardened. Same outcome contract as the other
 // routes; on a miss the ported static lifter (when one exists for the family)
 // runs immediately so its recovery isn't diluted by unrelated fallback tiers.
@@ -1907,7 +1935,7 @@ const FAMILY_WALL_NOTES = {
   ironveil: 'Ironveil is VM-based in current builds. Detection is reliable. v1.9.0 behavioral VM lifting engages when the dispatcher is captured at runtime; otherwise the decrypted constant pool is delivered.',
   xhider: 'Xhider wraps code in a MoonSec-style VM. Detection is reliable. v1.9.0 behavioral VM lifting engages when the dispatcher is captured at runtime; otherwise the decrypted constant pool is delivered.',
   '25ms': '25ms-branded builds route through VM obfuscators (often Luraph-family). v1.9.0 behavioral VM lifting engages when the dispatcher is captured at runtime; otherwise the decrypted constant pool is delivered.',
-  moonsec_v3: "This MoonSec V3 build derives its constant-pool keys at runtime (escrow/anti-tamper). v1.9.0 behavioral VM lifting engages automatically: the jailed run captures the dispatcher, probes every opcode against the obfuscator's own handlers, and transpiles the bytecode into a runnable runner — decrypt-then-load variants still hand their full source to load() for complete recovery.",
+  moonsec_v3: "MoonSec V3 builds are normally devirtualized statically by the vendored rex-deob engine and decompiled to ordinary Lua source. This build did not match that devirtualizer, so the jailed VM lifting / constant-harvest fallback was used and any recovered output is labelled partial.",
   moonsec_v2: "This MoonSec V2 build derives its keys at runtime (escrow mode). The jailed VM runs this dispatcher end-to-end against a production-shaped Roblox environment (Is* probes return production booleans, executor-only methods read nil, PlaceId/JobId real-shaped) and replays its key schedule. v1.9.0 behavioral VM lifting: instruction stream + decrypted constant pool captured at the dispatcher, every opcode probed against the build's own handlers, bytecode transpiled into a runnable runner. Decrypt-then-load variants hand their full decrypted source to load() for complete recovery. The very newest anti-dump builds may still fragment.",
   clyde: 'Clyde wraps its payload behind a custom loader. The jailed dumper run captures decrypted load() chunks and the string pool, and the unconditional static peel recovers every readable constant — the .clyde command runs this chain end-to-end.',
   luast: 'LuaST (luast.clv.cloud) levels 1–3 are wrapper/string-array schemes. The static peel + jailed dumper run recover constants, captured chunks and readable structure — the .luast command runs this chain end-to-end.',

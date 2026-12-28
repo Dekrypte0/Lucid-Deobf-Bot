@@ -1,7 +1,7 @@
 /**
  * Lucid Deobf Bot — upstream external engine bridge (v2.26.0).
  *
- * Runs the seven vendored upstream deobfuscator repositories in
+ * Runs the eight vendored upstream deobfuscator repositories in
  * `vendor/external/` (credits in vendor/external/README.md) through
  * spawnHardened: scrubbed env, hard timeout, SIGKILL, no bot tokens.
  *
@@ -48,6 +48,20 @@ export function clearExternalCache() {
 function runtime(name) {
   if (runtimeCache.has(name)) return runtimeCache.get(name);
   let found = null;
+  if (name === 'dotnet') {
+    // The MoonSec V3 engine is a framework-dependent .NET 8 assembly.
+    // Check the installed runtimes rather than trusting `--version` alone.
+    try {
+      const r = spawnSync('dotnet', ['--list-runtimes'], {
+        encoding: 'utf8', timeout: 5_000, windowsHide: true,
+      });
+      const majors = [...String(r.stdout || '').matchAll(/Microsoft\.NETCore\.App\s+(\d+)\./g)]
+        .map((m) => Number(m[1]));
+      if (!r.error && r.status === 0 && majors.some((v) => v >= 8)) found = 'dotnet';
+    } catch { /* no .NET runtime */ }
+    runtimeCache.set(name, found);
+    return found;
+  }
   const candidates = {
     python: process.platform === 'win32' ? ['python', 'py'] : ['python3', 'python'],
     java: ['java'],
@@ -99,8 +113,42 @@ export function resolveArtifact(artifact) {
 const nodeScript = (rel) => path.join(VENDOR_EXTERNAL, rel);
 const UNLUAC_JAR = path.join(VENDOR_EXTERNAL, 'psu', 'tools', 'unluac.jar');
 
-/** All seven upstream repositories carried in vendor/external/. */
+function isFile(p) {
+  try { return fs.statSync(p).isFile(); } catch { return false; }
+}
+
+// ---- MoonSec V3 (vendored rex-deob engine) ---------------------------------
+// rex-deob's MoonsecDeobfuscator devirtualizes MoonSec V3 to Lua 5.1 bytecode;
+// the bundled luadec / unluac / decom.lua then decompile that bytecode to
+// ordinary Lua source. Binaries are vendored from Ryanabcraft/rex-deob under
+// vendor/external/rex-deob/engines/moonsec and tools/ (credits preserved).
+const REX_DEOB_DIR = path.join(VENDOR_EXTERNAL, 'rex-deob');
+const MOONSEC_V3_DIR = path.join(REX_DEOB_DIR, 'engines', 'moonsec');
+const LUADEC_EXE = path.join(REX_DEOB_DIR, 'tools', 'luadec.exe');
+
+export function resolveMoonsecV3Dll() {
+  const candidates = [
+    path.join(extBinRoot(), platformDir(), 'MoonsecDeobfuscator', 'MoonsecDeobfuscator.dll'),
+    path.join(extBinRoot(), platformDir(), 'MoonsecDeobfuscator.dll'),
+    path.join(extBinRoot(), 'MoonsecDeobfuscator', 'MoonsecDeobfuscator.dll'),
+    path.join(MOONSEC_V3_DIR, 'bin', 'MoonsecDeobfuscator.dll'),
+  ];
+  return candidates.find(isFile) || null;
+}
+
+function resolveMoonsecV3Exe() {
+  if (process.platform !== 'win32') return null;
+  const suffix = '.exe';
+  const candidates = [
+    path.join(extBinRoot(), platformDir(), 'MoonsecDeobfuscator', 'MoonsecDeobfuscator' + suffix),
+    path.join(MOONSEC_V3_DIR, 'bin', 'MoonsecDeobfuscator.exe'),
+  ];
+  return candidates.find(isFile) || null;
+}
+
+/** All eight upstream repositories carried in vendor/external/. */
 export const UPSTREAM_REPOS = Object.freeze({
+  moonsec_v3: { repo: 'Ryanabcraft/rex-deob', dir: 'rex-deob', bridge: 'external-engines.js' },
   moonsec_v2: { repo: 'neosnappp/moonsec-v2-deobfuscator', dir: 'moonsec-v2', bridge: 'external-engines.js' },
   prometheus: { repo: 'nestedexpression/Prometheus-Deobfuscator', dir: 'prometheus', bridge: 'ported.js' },
   ironveil_v1: { repo: 'nestedexpression/IronveilV1', dir: 'ironveil-v1', bridge: 'ported.js' },
@@ -115,6 +163,21 @@ export const UPSTREAM_REPOS = Object.freeze({
  * where `output` is either a file path or the sentinel 'stdout'.
  */
 export const EXTERNAL_ENGINES = {
+  moonsec_v3: {
+    upstream: 'Ryanabcraft/rex-deob (engines/moonsec)',
+    label: 'MoonSec V3 static devirtualizer + luadec decompiler (rex-deob)',
+    kind: 'moonsec',
+    needs: ['dotnet'],
+    plan: (dir, input) => {
+      const luac = path.join(dir, 'deobf.luac');
+      const dll = resolveMoonsecV3Dll();
+      const cmd = dll ? runtime('dotnet') : resolveMoonsecV3Exe();
+      const args = dll
+        ? [dll, '-dev', '-i', input, '-o', luac]
+        : ['-dev', '-i', input, '-o', luac];
+      return { cmd, args, cwd: dir, output: luac, decompile: 'moonsec', luac };
+    },
+  },
   moonsec_v2: {
     upstream: 'neosnappp/moonsec-v2-deobfuscator',
     label: 'MoonSec V2 standalone Python deobfuscator (neosnappp)',
@@ -254,6 +317,7 @@ function needBlock(need) {
   if (need === 'java' && !runtime('java')) return 'Java runtime not on PATH (unluac.jar)';
   if (need === 'luau' && !runtime('luau')) return 'luau interpreter not on PATH';
   if (need === 'luaProbe' && !runtime('luaProbe')) return 'Lua runtime not on PATH (VM probe)';
+  if (need === 'dotnet' && !runtime('dotnet')) return '.NET runtime 8+ not on PATH';
   return null;
 }
 
@@ -274,6 +338,12 @@ export function externalBlockReason(spec) {
   for (const need of spec.needs || []) {
     const b = needBlock(need);
     if (b) return b;
+  }
+  if (spec.kind === 'moonsec') {
+    if (!resolveMoonsecV3Dll() && !resolveMoonsecV3Exe()) {
+      return 'MoonSec V3 engine binaries missing (vendor/external/rex-deob/engines/moonsec)';
+    }
+    return null;
   }
   if (spec.kind === 'dotnet' && !resolveArtifact(spec.artifact)) {
     // A registered fallback (e.g. pure-Python Hercules) keeps the family
@@ -297,6 +367,108 @@ export function externalEngineStatus() {
 
 function cleanOutput(text) {
   return String(text || '').replace(/^\uFEFF/, '');
+}
+
+const LUA_BYTECODE_MAGIC = Buffer.from([0x1b, 0x4c, 0x75, 0x61]); // "\x1bLua"
+
+async function readText(p) {
+  try { return cleanOutput((await fsp.readFile(p)).toString('utf8')); }
+  catch { return ''; }
+}
+
+/**
+ * Turn MoonSec V3 devirtualizer output into readable Lua source.
+ * The engine writes Lua 5.1 bytecode (.luac); decompile it with the tools
+ * bundled alongside the engine (luadec → unluac.jar → decom.lua), accepting
+ * only substantive Lua source. Never returns the bytecode blob as source.
+ */
+async function decompileMoonsecBytecode(luacPath, runDir, timeoutMs, serviceId) {
+  let raw;
+  try { raw = await fsp.readFile(luacPath); }
+  catch (e) { return { ok: false, error: `MoonSec V3 bytecode missing: ${String(e.message || e).slice(0, 160)}` }; }
+  if (!raw.length) return { ok: false, error: 'MoonSec V3 engine produced empty bytecode' };
+  if (raw.length < 4 || !raw.subarray(0, 4).equals(LUA_BYTECODE_MAGIC)) {
+    // Defensive: if the engine already emitted source, accept it only when it
+    // is real Lua and not still the obfuscated VM wrapper.
+    const text = cleanOutput(raw.toString('utf8'));
+    if (hasSubstantiveLua(text)) return { ok: true, output: text };
+    return { ok: false, error: 'MoonSec V3 engine output is neither Lua bytecode nor Lua source' };
+  }
+
+  const outLua = path.join(runDir, 'deobf.lua');
+  const deadline = Date.now() + Math.min(timeoutMs, 75_000);
+  const stepBudget = () => Math.max(0, Math.min(45_000, deadline - Date.now()));
+  const failures = [];
+  const noteFail = (name, r) => {
+    const msg = String(r?.stderr || r?.stdout || r?.error || '').trim().split(/\r?\n/).slice(-2).join(' | ');
+    failures.push(`${name} exit ${r?.code ?? 'n/a'}${msg ? `: ${msg.slice(0, 140)}` : ''}`);
+  };
+
+  // 1) luadec (bundled Rust Windows build) — cleanest output.
+  if (process.platform === 'win32' && isFile(LUADEC_EXE)) {
+    const budget = stepBudget();
+    if (budget >= 500) {
+      try {
+        const r = await spawnHardened(LUADEC_EXE, ['--deobfuscate', luacPath, outLua], {
+          cwd: runDir,
+          timeoutMs: budget,
+          maxBuffer: 64 * 1024 * 1024,
+          label: `external:${serviceId}:luadec`,
+        });
+        const text = await readText(outLua);
+        if (r.code === 0 && hasSubstantiveLua(text)) return { ok: true, output: text };
+        noteFail('luadec', r);
+      } catch (e) { failures.push(`luadec: ${String(e?.message || e).slice(0, 140)}`); }
+    }
+  }
+
+  // 2) unluac.jar via Java.
+  const java = runtime('java');
+  const jar = [
+    path.join(MOONSEC_V3_DIR, 'unluac.jar'),
+    UNLUAC_JAR,
+  ].find(isFile);
+  if (java && jar) {
+    const budget = stepBudget();
+    if (budget >= 500) {
+      try {
+        const r = await spawnHardened(java, ['-jar', jar, '--nodebug', luacPath], {
+          cwd: runDir,
+          timeoutMs: budget,
+          maxBuffer: 64 * 1024 * 1024,
+          label: `external:${serviceId}:unluac`,
+        });
+        const text = cleanOutput(r.stdout);
+        if (r.code === 0 && hasSubstantiveLua(text)) return { ok: true, output: text };
+        noteFail('unluac', r);
+      } catch (e) { failures.push(`unluac: ${String(e?.message || e).slice(0, 140)}`); }
+    }
+  }
+
+  // 3) Bundled Lua 5.1 + decom.lua.
+  const luaBin = path.join(MOONSEC_V3_DIR, 'lua', process.platform === 'win32' ? 'lua5.1.exe' : 'lua5.1');
+  const decom = path.join(MOONSEC_V3_DIR, 'decom.lua');
+  if (isFile(luaBin) && isFile(decom)) {
+    const budget = stepBudget();
+    if (budget >= 500) {
+      try {
+        const r = await spawnHardened(luaBin, [decom, luacPath, outLua], {
+          cwd: MOONSEC_V3_DIR,
+          timeoutMs: budget,
+          maxBuffer: 64 * 1024 * 1024,
+          label: `external:${serviceId}:decom`,
+        });
+        const text = await readText(outLua);
+        if (r.code === 0 && hasSubstantiveLua(text)) return { ok: true, output: text };
+        noteFail('decom.lua', r);
+      } catch (e) { failures.push(`decom.lua: ${String(e?.message || e).slice(0, 140)}`); }
+    }
+  }
+
+  return {
+    ok: false,
+    error: `MoonSec V3 bytecode decompile failed${failures.length ? ` (${failures.join('; ').slice(0, 260)})` : ''}`,
+  };
 }
 
 /**
@@ -349,7 +521,11 @@ export async function runExternal(serviceId, inputPath, {
       catch (e) {
         return { ok: false, error: `${serviceId} external engine wrote no output file: ${String(e.message || e).slice(0, 160)}`, how: activeLabel };
       }
-      if (plan.decompile) {
+      if (plan.decompile === 'moonsec') {
+        const dec = await decompileMoonsecBytecode(plan.output, runDir, timeoutMs, serviceId);
+        if (!dec.ok) return { ok: false, error: dec.error, how: activeLabel };
+        output = dec.output;
+      } else if (plan.decompile) {
         const java = runtime('java');
         if (!java) return { ok: false, error: 'Java runtime needed to decompile recovered .luac', how: activeLabel, unavailable: true };
         const dec = await spawnHardened(java, ['-jar', UNLUAC_JAR, '--nodebug', plan.output], {

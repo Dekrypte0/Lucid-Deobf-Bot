@@ -62,6 +62,14 @@ export const PORTED_FAMILIES = {
     deobf: 'prometheus:deobfuscate',
     how: 'Prometheus AST/VM deobfuscator (LeakD, MIT)',
   },
+  // WeAreDevs obfuscator output shares the Prometheus VM/decrypt structure the
+  // vendored Prometheus pipeline unwraps (verified on real WeAreDevs samples).
+  wearedevs: {
+    mod: 'Prometheus-Deobfuscator/src/index.js',
+    detect: null,
+    deobf: 'prometheus:deobfuscate',
+    how: 'Prometheus AST/VM deobfuscator (WeAreDevs lineage, LeakD, MIT)',
+  },
   ironveil: {
     mod: 'ironveil_deob.js',
     detect: 'detectIronveil',
@@ -77,7 +85,7 @@ export const PORTED_FAMILIES = {
 };
 
 /** Families the pipeline routes to the ported lifter FIRST (before engine). */
-export const PORTED_FIRST = new Set(['clyde', 'luaobfuscator_com', 'ironveil', 'prostone']);
+export const PORTED_FIRST = new Set(['clyde', 'luaobfuscator_com', 'ironveil', 'prostone', 'wearedevs']);
 
 export function portedFamilyFor(serviceId) {
   return serviceId ? PORTED_FAMILIES[serviceId] || null : null;

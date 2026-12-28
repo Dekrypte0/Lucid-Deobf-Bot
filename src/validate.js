@@ -116,6 +116,97 @@ export function guessVerifyLang(src, filename = '') {
  * preference order (largest first per engine output).
  * @returns {{ chosen: {name, buffer}|null, verification, attempts: [] }}
  */
+const PROBE_OBJECTS = 'Folder|ScreenGui|Frame|Path2D|ImageButton|TextLabel|TextButton|TextBox';
+const PROBE_NEW = new RegExp(`^(?:local\\s+(\\w+)\\s*=\\s*)?Instance\\.new\\("(?:${PROBE_OBJECTS})"(?:,.*)?\\)$`);
+const PROBE_SERVICE = /^local\s+(\w+)\s*=\s*game:GetService\("(?:HttpService|RunService)"\)$/;
+const PROBE_CONNECT = /^local\s+(\w+)\s*=\s*.+\.\w+:Connect\(function\([^)]*\)\s*$/;
+const PROBE_SIGNAL_CONNECT = /^(?:game|workspace)\.[A-Za-z_]\w*:Connect\(function\([^)]*\)\s*$/;
+const PROBE_TASK = /^task\.(?:spawn|delay|defer)\((?:[^)]*,\s*)?function\([^)]*\)\s*$/;
+const PROBE_WAIT = /^(?:task\.wait|(?:game|workspace)\.[A-Za-z_]\w*:Wait)\([^)]*\)$/;
+
+/**
+ * True when a recovered artifact is *only* Luraph's injected anti-analysis
+ * probe suite (throwaway Folder/ScreenGui/Frame/Path2D trees, empty task
+ * callbacks, immediate signal connect/disconnect pairs, HttpService/RunService
+ * touch probes). Luraph plants this at the top of protected builds; an
+ * emulator that aborts after the probes produces a syntactically valid file
+ * that contains no user payload at all. Delivering it as "recovered source"
+ * or keeping it as the only partial would hide the real build's absence.
+ * Narrow on purpose: any unrecognised statement, any non-probe receiver, or
+ * fewer than two probe signatures => false.
+ */
+export function isProbeOnlyTrace(code) {
+  const lines = String(code || '').split(/\r?\n/);
+  const probeVars = new Set();
+  let signatures = 0;
+  let strong = 0;
+  let statements = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const t = lines[i].trim();
+    if (!t || t.startsWith('--')) continue;
+    statements += 1;
+    if (PROBE_TASK.test(t)) {
+      signatures += 1;
+      strong += 1;
+      let j = i + 1;
+      while (j < lines.length && lines[j].trim() !== 'end)') {
+        const inner = lines[j].trim();
+        if (inner && !inner.startsWith('--') && inner !== 'end)' && !PROBE_WAIT.test(inner)) return false;
+        j += 1;
+      }
+      if (j >= lines.length) return false;
+      i = j;
+      continue;
+    }
+    const conn = PROBE_CONNECT.exec(t);
+    if (conn || PROBE_SIGNAL_CONNECT.test(t)) {
+      if (conn) probeVars.add(conn[1]);
+      signatures += 1;
+      strong += 1;
+      let j = i + 1;
+      while (j < lines.length && lines[j].trim() !== 'end)') {
+        const inner = lines[j].trim();
+        if (inner && !inner.startsWith('--') && inner !== 'end)') return false;
+        j += 1;
+      }
+      if (j >= lines.length) return false;
+      i = j;
+      continue;
+    }
+    const neu = PROBE_NEW.exec(t);
+    if (neu) {
+      if (neu[1]) probeVars.add(neu[1]);
+      signatures += 1;
+      // A bare `Instance.new("Folder")` statement or a Path2D probe instance
+      // is distinctive of Luraph's fingerprint suite, not ordinary GUI code.
+      if (!neu[1] || /Instance\.new\("Path2D"/.test(t)) strong += 1;
+      continue;
+    }
+    const svc = PROBE_SERVICE.exec(t);
+    if (svc) {
+      probeVars.add(svc[1]);
+      signatures += 1;
+      continue;
+    }
+    if (PROBE_WAIT.test(t)) {
+      signatures += 1;
+      if (!/^task\.wait/.test(t)) strong += 1;
+      continue;
+    }
+    const recv = /^(\w+)\s*[.:[]/.exec(t);
+    const assignRecv = /^(\w+)\./.exec(t);
+    // Calls with callback bodies (e.g. a real UI's MouseButton1Click handler)
+    // are user code, not probe-suite statements.
+    if ((recv && probeVars.has(recv[1])) || (assignRecv && probeVars.has(assignRecv[1]))) {
+      if (/\bfunction\b|:Connect\(/.test(t)) return false;
+      signatures += 1;
+      continue;
+    }
+    return false;
+  }
+  return statements > 0 && signatures >= 2 && strong >= 1;
+}
+
 export function verifyBest(candidates, { lang = null } = {}) {
   const attempts = [];
   let fallback = null;

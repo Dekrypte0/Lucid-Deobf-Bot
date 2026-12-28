@@ -55,7 +55,7 @@ export const SERVICES = [
   },
   {
     id: 'moonsec_v3', name: 'MoonSec V3', lang: 'lua', tier: TIER.FULL, engineFamily: 'moonsec-v3',
-    versions: 'V3 (static-key builds fully; escrow/runtime-key builds report an honest wall)',
+    versions: 'V3 (static devirtualizer + luadec decompile via rex-deob engine)',
     indicators: [
       { re: /protected with MoonSec\s*V?3/i, weight: 60, label: 'MoonSec V3 header' },
       { re: /\bMoonSec\s*V3\b|\bMoonSecV3\b|\bMOSV3\b/i, weight: 40, label: 'MoonSec V3 token' },

@@ -16,7 +16,7 @@ Powered by the repo-owned BypassX Rust engine (`engine/`, v0.1.0 static Lua/Luau
 - **Dynamic constant harvest (last tier)** — for escrow/anti-tamper VM builds the bot runs ONLY the VM's decryption init inside a jailed fengari Lua VM (no host access, no network, instruction budget + hard SIGKILL) and captures the decrypted string pool — so even "impossible" builds deliver their constants instead of nothing.
 - **Honest walls** — when a build is genuinely static-proof the bot says so instead of pasting garbage back. Passthrough echo is detected and rejected.
 - **24/7 keep-alive on Render free** — web service + /health checks + 9-minute self-ping through the public URL + an independent GitHub Actions ping every 10 minutes.
-- **Seven upstream deobfuscator engines vendored (v2.26.0)** — MoonSec V2 (Python), Prometheus, Ironveil V1, 6-Pack (GoofyScator / Hercules / IronBrew2 / LuaObfuscator.com / obfuscator.io / Xhider), 77fuscator, PSU, and MoonVeil 1.4.5 — all wired into the hardened pipeline and built/published by GitHub Actions.
+- **Eight upstream deobfuscator engines vendored (v2.26.0)** — MoonSec V3 (rex-deob static devirtualizer + luadec), MoonSec V2 (Python), Prometheus, Ironveil V1, 6-Pack (GoofyScator / Hercules / IronBrew2 / LuaObfuscator.com / obfuscator.io / Xhider), 77fuscator, PSU, and MoonVeil 1.4.5 — all wired into the hardened pipeline and built/published by GitHub Actions.
 - **Hardened** — samples are never executed by default (pure static analysis), every engine runs in a scrubbed-env 0700 tmpdir with hard timeouts and SIGKILL, and Discord tokens never reach child processes. No vm2/isolated-vm.
 
 ## Supported services
@@ -26,7 +26,7 @@ Powered by the repo-owned BypassX Rust engine (`engine/`, v0.1.0 static Lua/Luau
 | Service | Versions | Notes |
 | --- | --- | --- |
 | **Luraph** | v11 → **v15.2** (latest) | wire-toolkit: quoted-carrier, BE ascii85, per-build constant-pool decryption; v15 odSQ path; **v1.6: v15.x payload-structure parse + per-build key-carrier capture + jailed-VM pool replay**; v15.2 gets the vendored `pes-151` CFG+SSA devirtualizer first (native Rust lifter → pes → ext → jailed VM), with trace-only results delivered as honestly-labelled partials; the v15 CFG+SSA lifter resolves its `luau-ast` offline from the vendored 2zvh build, and when a layout has no closure makers its behaviour-trace fallback is labelled partial if the emulator run aborts; v14.6–v14.9 run through the vendored hybrid CFG+trace CLI (empty traces/placeholders are rejected so lanes fall through) |
-| **MoonSec** | V1 / V2 / V3 | static-key builds fully; V2 also runs the vendored `neosnappp/moonsec-v2-deobfuscator` Python engine (`.ms2`); **v1.6: the V2/V3 escrow dispatcher now runs end-to-end inside the jailed VM** (Luau shim: compound assigns + if-expressions, `math.ldexp`/`frexp`, full Luau bit32, exploit-probe globals read nil) — the newest anti-dump builds still poison their pool |
+| **MoonSec** | V1 / V2 / V3 | V3 runs the vendored `Ryanabcraft/rex-deob` static devirtualizer + luadec decompiler (`.ms3`) and returns ordinary Lua source; V2 runs the vendored `neosnappp/moonsec-v2-deobfuscator` Python engine (`.ms2`); static-key builds recover fully, and the escrow dispatcher runs inside the jailed VM as fallback (Luau shim: compound assigns + if-expressions, `math.ldexp`/`frexp`, full Luau bit32, exploit-probe globals read nil) — the newest anti-dump builds still poison their pool |
 | **IronBrew** | 1 (Aztup Brew) & 2 | IronBrew2 = full devirt; IronBrew3 (v0.235 / v0.248) is detected and gets engine sweep + jailed harvest + static peel (no working vendored IR parser — rex `ib3` misses real corpus builds, so it is not wired) |
 | **Prometheus** | latest, incl. **VMify** | AST + VM pipeline + vendored `nestedexpression/Prometheus-Deobfuscator` (`.prom`) |
 | **Hercules** | V2.x (latest) | full devirt + vendored .NET 8 Hercules engine (`.hcs`); falls back to the pure-Python `deobfhercules` static decompiler when the .NET artifact is not prepared |
@@ -326,12 +326,13 @@ The engine binary is fetched at boot from the repo's GitHub Release — no Rust 
 
 ## External deobfuscator engines (v2.26.0)
 
-All seven upstream engine repositories live in [`vendor/external/`](vendor/external/README.md)
+All eight upstream engine repositories live in [`vendor/external/`](vendor/external/README.md)
 and are wired into `src/pipeline.js` through the hardened `src/external-engines.js`
 bridge (scrubbed env, isolated 0700 workdir, hard timeout, SIGKILL, no tokens):
 
 | Upstream repository | Family / commands | Runtime |
 | --- | --- | --- |
+| [`Ryanabcraft/rex-deob`](https://github.com/Ryanabcraft/rex-deob) | MoonSec V3 — `.ms3` | .NET 8 + luadec / unluac / decom.lua |
 | [`neosnappp/moonsec-v2-deobfuscator`](https://github.com/neosnappp/moonsec-v2-deobfuscator) | MoonSec V2 — `.ms2` | Python 3 |
 | [`nestedexpression/Prometheus-Deobfuscator`](https://github.com/nestedexpression/Prometheus-Deobfuscator) | Prometheus — `.prom` | Node.js (ported bridge) |
 | [`nestedexpression/IronveilV1`](https://github.com/nestedexpression/IronveilV1) | Ironveil V1 — `.iv` | Node.js (ported bridge) |
@@ -357,7 +358,7 @@ Built standing on excellent open-source work:
 - [Svenskithesource/PyArmor-Unpacker](https://github.com/Svenskithesource/PyArmor-Unpacker) & [Lil-House/Pyarmor-Static-Unpack-1shot](https://github.com/Lil-House/Pyarmor-Static-Unpack-1shot) — pyArmor research
 - [PhoenixZeng/LuraphDeobfuscator](https://github.com/PhoenixZeng/LuraphDeobfuscator), [Lethal-Luka/IronbrewDeobfuscator](https://github.com/Lethal-Luka/IronbrewDeobfuscator), [ben-sb/obfuscator-io-deobfuscator](https://github.com/ben-sb/obfuscator-io-deobfuscator), [BlackCatOfficialytb/xhider-deobfuscator](https://github.com/BlackCatOfficialytb/xhider-deobfuscator) — technique references
 - [terrorlua/obfuscator-samples](https://github.com/terrorlua/obfuscator-samples) — labeled sample corpus used for calibration
-- [neosnappp/moonsec-v2-deobfuscator](https://github.com/neosnappp/moonsec-v2-deobfuscator), [nestedexpression/Prometheus-Deobfuscator](https://github.com/nestedexpression/Prometheus-Deobfuscator), [nestedexpression/IronveilV1](https://github.com/nestedexpression/IronveilV1), [nestedexpression/lua-deobfuscators](https://github.com/nestedexpression/lua-deobfuscators), [nestedexpression/PSU-Deobfuscator](https://github.com/nestedexpression/PSU-Deobfuscator), [Bytecoded1337/77fuscatorDeobfuscator](https://github.com/Bytecoded1337/77fuscatorDeobfuscator), [prostone4/Moonveil-1.4.5-Deobfuscator](https://github.com/prostone4/Moonveil-1.4.5-Deobfuscator) — vendored upstream engines (v2.26.0)
+- [Ryanabcraft/rex-deob](https://github.com/Ryanabcraft/rex-deob), [neosnappp/moonsec-v2-deobfuscator](https://github.com/neosnappp/moonsec-v2-deobfuscator), [nestedexpression/Prometheus-Deobfuscator](https://github.com/nestedexpression/Prometheus-Deobfuscator), [nestedexpression/IronveilV1](https://github.com/nestedexpression/IronveilV1), [nestedexpression/lua-deobfuscators](https://github.com/nestedexpression/lua-deobfuscators), [nestedexpression/PSU-Deobfuscator](https://github.com/nestedexpression/PSU-Deobfuscator), [Bytecoded1337/77fuscatorDeobfuscator](https://github.com/Bytecoded1337/77fuscatorDeobfuscator), [prostone4/Moonveil-1.4.5-Deobfuscator](https://github.com/prostone4/Moonveil-1.4.5-Deobfuscator) — vendored upstream engines (v2.26.0)
 - [upx/upx](https://github.com/upx/upx), [Pastefy](https://pastefy.app)
 
 **What this bot adds over the OSS bots:** 27-service detection with confidence %, Luraph v11–v15.2 recovery (wire decryption + native Rust lifter + pes-151 devirtualizer), a jailed-VM dynamic constant harvester for escrow builds, pure-output policy, honest walls/partial labelling, Components V2 UX, dual prefix/slash commands, 24/7 free-tier keep-alive, and hardened sandboxing. The bundled Rust engine is the repo-owned 0.1.0 static Lua/Luau rewriter via a CLI adapter; most VM/Python/packer recovery comes from the vendored upstream engines and ported lifters.
