@@ -100,6 +100,75 @@ if (probe.available) {
     assert.ok(result.code.includes('Luraph v14 devirtualization'), 'state-devirt stage did not run');
     assert.ok(result.stages.some((s) => String(s.name).includes('state-devirt:hit')), 'state-devirt:hit stage missing');
   }, 200_000);
+
+  // Generalized v14 builds: each build randomizes proto slot layout and/or
+  // opcode numbering. The runtime-state capture (state graph + decoded payload
+  // + loadstring chunk + constant pool) works across builds, but the recovered
+  // Tokra ISA only applies to matching builds — lift must be gated honestly.
+  const gapFixtures = [
+    { name: 'luraph1', version: 'v14.4.2', payload: 29_648, stub: 2924, strings: 161, numbers: 52, ints: 20, protos: 25, instructions: 1716, rejected: /proto layout mismatch/ },
+    { name: 'luraph4', version: 'v14.4.2', payload: 409_316, stub: 2922, strings: 150, numbers: 52, ints: 17, protos: 25, instructions: 1685, rejected: /11-slot proto layout/ },
+    { name: 'luraph5', version: 'v14.5.1', payload: 26_180, stub: 2476, strings: 179, numbers: 56, ints: 39, protos: 69, instructions: 2860, rejected: /outside the recovered ISA/ },
+    { name: 'luraph6', version: 'v14.4.2', payload: 230_560, stub: 2922, strings: 159, numbers: 53, ints: 20, protos: 25, instructions: 1747, rejected: /11-slot proto layout/ },
+  ];
+
+  for (const fx of gapFixtures) {
+    await check(`generalized ${fx.name}: state + payload + stub + pool captured, lift honestly gated`, async () => {
+      const srcPath = path.join(root, 'test', 'fixtures', 'thirdparty', `${fx.name}-obf.lua`);
+      const srcText = fs.readFileSync(srcPath, 'latin1');
+      const r = await runLuraph14Devirt(srcText, { timeoutMs: 60_000, version: fx.version });
+      assert.ok(r, 'devirt returned null');
+      assert.equal(r.verification.status, 'verified', `verification: ${JSON.stringify(r.verification)}`);
+      assert.equal(r.meta.payloadBytes, fx.payload, 'payload size mismatch');
+      assert.equal(r.meta.stubBytes, fx.stub, 'stub size mismatch');
+      assert.deepEqual(
+        { strings: r.meta.constants?.strings, numbers: r.meta.constants?.numbers, ints: r.meta.constants?.ints },
+        { strings: fx.strings, numbers: fx.numbers, ints: fx.ints },
+        'constant pool mismatch',
+      );
+      assert.equal(r.meta.protos, fx.protos, 'proto count mismatch');
+      assert.equal(r.meta.instructions, fx.instructions, 'instruction count mismatch');
+      assert.equal(r.meta.lift, null, 'randomized-ISA build must not produce a lift');
+      assert.match(String(r.meta.liftRejected || ''), fx.rejected, 'wrong lift-rejection reason');
+      assert.ok(r.code.includes('instruction-level lift: not emitted'), 'honest lift-unavailable section missing');
+      assert.ok(!r.code.includes('DEVIRTUALIZED SOURCE'), 'overclaims devirtualized source without a verified lift');
+      assert.ok(r.code.includes('recovered source'), 'captured loadstring chunk not embedded');
+    });
+  }
+
+  await check('generalized luraph2 (v14.5.1 flat): state + payload captured, pool/lift reported unavailable', async () => {
+    const srcPath = path.join(root, 'test', 'fixtures', 'thirdparty', 'luraph2-obf.lua');
+    const r = await runLuraph14Devirt(fs.readFileSync(srcPath, 'latin1'), { timeoutMs: 60_000, version: 'v14.5.1' });
+    assert.ok(r, 'devirt returned null');
+    assert.equal(r.verification.status, 'verified');
+    assert.equal(r.meta.payloadBytes, 11_132);
+    assert.equal(r.meta.stubBytes, 0);
+    assert.equal(r.meta.constants, null, 'unrecognized constant grammar must not be reported as an empty pool');
+    assert.match(String(r.meta.constantsRejected || ''), /header\/tag grammar/);
+    assert.equal(r.meta.lift, null);
+    assert.match(String(r.meta.liftRejected || ''), /no proto-like tables/);
+    assert.ok(r.code.includes('Constant pool: not decoded'), 'missing honest constant-pool-unavailable note');
+    assert.ok(r.code.includes('STATE_STRINGS'), 'state-graph strings not surfaced');
+    assert.ok(r.meta.stateStrings >= 100, `state strings too few: ${r.meta.stateStrings}`);
+    assert.ok(r.code.includes('https://discord.gg/Uwwbd2T3cf'), 'user URL missing from state strings');
+    assert.ok(r.code.includes('BENJO PANEL'), 'user label missing from state strings');
+    assert.ok(r.code.includes('instruction-level lift: not emitted'));
+    assert.ok(!r.code.includes('DEVIRTUALIZED SOURCE'));
+  });
+
+  for (const name of ['luraph1', 'luraph4', 'luraph5', 'luraph6', 'luraph2']) {
+    await check(`full pipeline ${name}: state-devirt hit, verified output, honest partial note`, async () => {
+      const p = path.join(root, 'test', 'fixtures', 'thirdparty', `${name}-obf.lua`);
+      const result = await deobfuscate({ buffer: fs.readFileSync(p), filename: path.basename(p) });
+      assert.ok(result.ok, 'pipeline failed');
+      assert.equal(result.verification && result.verification.status, 'verified', `verification: ${JSON.stringify(result.verification)}`);
+      assert.ok(result.stages.some((s) => String(s.name).includes('state-devirt:hit')), 'state-devirt:hit stage missing');
+      assert.ok(result.code.includes('instruction-level lift: not emitted'), 'lift-unavailable section missing');
+      assert.ok(!result.code.includes('DEVIRTUALIZED SOURCE'), 'overclaim in output');
+      assert.match(String(result.partialNote || ''), /Instruction-level lift not emitted:/, 'partialNote missing lift-unavailable reason');
+      assert.ok(!/lifted register-level program|fully deserialized program/.test(String(result.partialNote || '')), 'overclaim in partialNote');
+    });
+  }
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);

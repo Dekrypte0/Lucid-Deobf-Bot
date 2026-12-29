@@ -49,6 +49,26 @@ export function b85decode(raw) {
   return Uint8Array.from(out);
 }
 
+/**
+ * Big-endian base85 variant used by Luraph v14.4.x/v14.5.1 blobs (`[=[LPH…]=]`
+ * and the outer LZMA loader blobs). Same magic skip + `z` expansion as
+ * b85decode, but each 5-char group packs big-endian (byte1 = highest weight).
+ */
+export function b85decodeBE(raw) {
+  let s = raw.slice(4);
+  s = s.replace(/z/g, '!!!!!');
+  const out = [];
+  let i = 0;
+  const n = s.length;
+  while (i + 5 <= n) {
+    let F = 0;
+    for (let k = 0; k < 5; k++) F = F * 85 + (s.charCodeAt(i + k) - 33);
+    out.push((F >>> 24) & 255, (F >>> 16) & 255, (F >>> 8) & 255, F & 255);
+    i += 5;
+  }
+  return Uint8Array.from(out);
+}
+
 const STATE_TABLE = [0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 4, 5]; // LZMA kStateUpdate
 
 /**

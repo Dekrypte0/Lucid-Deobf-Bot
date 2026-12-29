@@ -326,6 +326,33 @@ function augmentIteration(r, i, bytesIn, layerStack) {
   return res;
 }
 
+/**
+ * Honest summary for Luraph v14 runtime-state capture results. Reflects only
+ * what was actually captured in dev14.meta (state graph, payload, stub,
+ * constant pool, verified lift) instead of assuming every artifact exists.
+ */
+function luraph14PartialNote(dev14, version) {
+  const meta = (dev14 && dev14.meta) || {};
+  const v = version || 'v14.x';
+  const parts = [`Luraph ${v} runtime-state capture: the build's own VM ran inside the offline emulator with its interpreter instrumented.`];
+  parts.push(`Deserialized state graph: ${meta.nodes || 0} tables${meta.protos ? ` (${meta.protos} proto-like tables, ${meta.instructions} instructions)` : ''}${meta.stateStrings ? `, ${meta.stateStrings} unique strings` : ''}.`);
+  if (meta.payloadBytes) parts.push(`Decoded payload binary captured: ${meta.payloadBytes} bytes.`);
+  if (meta.stubBytes) parts.push(`loadstring() chunk captured verbatim: ${meta.stubBytes} bytes.`);
+  else parts.push('No loadstring() chunk was produced before the build stopped.');
+  if (meta.constants) {
+    const c = meta.constants;
+    parts.push(`Constant pool: ${c.strings} strings, ${c.numbers} numbers, ${c.ints} int64s${c.bools ? `, ${c.bools} bools` : ''}.`);
+  } else if (meta.payloadBytes) {
+    parts.push('Constant pool not decoded (payload header/tag grammar not recognized for this build).');
+  }
+  if (meta.lift) {
+    parts.push(`Instruction stream lifted to syntax-verified Lua (${meta.lift.reachable}/${meta.lift.instructions} reachable instructions across ${meta.lift.protos} protos).`);
+  } else {
+    parts.push(`Instruction-level lift not emitted: ${meta.liftRejected || 'the captured state does not match the recovered ISA/layout'}.`);
+  }
+  return parts.join(' ');
+}
+
 /** Human label for a layer recovered without a family banner (loader wrappers). */
 function layerLabelFromHow(how) {
   const h = String(how || '');
@@ -1127,7 +1154,7 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
                 originalSize: buffer.length,
                 recoveredSize: dev14.code.length,
                 how: dev14.how,
-                partialNote: `Luraph ${detected.version || 'v14.x'} devirtualization: **the build's own VM was turned into the decompiler.** The payload VM ran inside the offline emulator with its deserializer, payload decoder and loadstring() hooked — the fully deserialized program (protos, opcode→handler maps, operand columns, constant pools) was dumped, the decoded payload binary captured from the build's own decoder, and the loadstring() chunk plus the lifted register-level program are delivered below with every decrypted pool string.${dev14.meta && dev14.meta.constants ? ` Constant pool: ${dev14.meta.constants.strings} strings, ${dev14.meta.constants.numbers} numeric constants.` : ''}`,
+                partialNote: luraph14PartialNote(dev14, detected.version || 'v14.x'),
                 engine: await engine.probe(),
               };
             }
@@ -1484,7 +1511,7 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
                 originalSize: buffer.length,
                 recoveredSize: dev14.code.length,
                 how: dev14.how,
-                partialNote: `Luraph ${detected.version || 'v14.x'} devirtualization: **the build's own VM was turned into the decompiler.** The payload VM ran inside the offline emulator with its interpreter instrumented — the fully deserialized program (protos, opcode→handler maps, operand columns, constant pools) was dumped at the deserializer exit, the decoded payload binary was captured from the build's own decoder, and the loadstring() chunk is delivered verbatim below with every decrypted pool string.${dev14.meta && dev14.meta.constants ? ` Constant pool: ${dev14.meta.constants.strings} strings, ${dev14.meta.constants.numbers} numeric constants.` : ''}${dev14.meta && dev14.meta.nestedMagics && dev14.meta.nestedMagics.length ? ` Multi-layer scan: nested container magics found (${dev14.meta.nestedMagics.map((x) => x.magic).join(', ')}).` : ' Multi-layer scan: no second container layer inside the payload.'}`,
+                partialNote: `${luraph14PartialNote(dev14, detected.version || 'v14.x')}${dev14.meta && dev14.meta.nestedMagics && dev14.meta.nestedMagics.length ? ` Multi-layer scan: nested container magics found (${dev14.meta.nestedMagics.map((x) => x.magic).join(', ')}).` : ' Multi-layer scan: no second container layer inside the payload.'}`,
                 engine: await engine.probe(),
               };
             }
