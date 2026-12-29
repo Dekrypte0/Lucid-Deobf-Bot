@@ -2515,13 +2515,6 @@ E.loadstring = function(src, chunkname)
 				-- next layer's loadstrings are captured too.
 				R.print("\0CHUNK " .. key)
 				R.print((R.gsub(src, ".", function(c) return R.fmt("%02x", R.byte(c)) end)))
-				-- opt-in capture-and-stop mode (v14 state-devirt): once the
-				-- first substantial loadstring chunk has been reported, abort
-				-- cleanly so an endless payload VM still yields ENVLOG output.
-				if CFG.abort_on_chunk and #src >= (CFG.abort_chunk_min or 512) then
-					ABORT_REASON = "chunk captured"
-					R.error(ABORT, 0)
-				end
 			elseif CFG.chunks_only then
 				-- the driver only wanted the chunk source: dump it now and stop.
 				-- Executing the raw (uninstrumented) VM here would be silent and

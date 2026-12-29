@@ -17,8 +17,6 @@
  * preserving its floor/float semantics. Byte-exact with the loader's output.
  */
 
-import zlib from 'node:zlib';
-
 const POW2 = [];
 for (let i = 0, v = 1; i < 33; i++, v *= 2) POW2[i] = v;
 
@@ -49,26 +47,6 @@ export function b85decode(raw) {
   return Uint8Array.from(out);
 }
 
-/**
- * Big-endian base85 variant used by Luraph v14.4.x/v14.5.1 blobs (`[=[LPH…]=]`
- * and the outer LZMA loader blobs). Same magic skip + `z` expansion as
- * b85decode, but each 5-char group packs big-endian (byte1 = highest weight).
- */
-export function b85decodeBE(raw) {
-  let s = raw.slice(4);
-  s = s.replace(/z/g, '!!!!!');
-  const out = [];
-  let i = 0;
-  const n = s.length;
-  while (i + 5 <= n) {
-    let F = 0;
-    for (let k = 0; k < 5; k++) F = F * 85 + (s.charCodeAt(i + k) - 33);
-    out.push((F >>> 24) & 255, (F >>> 16) & 255, (F >>> 8) & 255, F & 255);
-    i += 5;
-  }
-  return Uint8Array.from(out);
-}
-
 const STATE_TABLE = [0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 4, 5]; // LZMA kStateUpdate
 
 /**
@@ -78,7 +56,7 @@ const STATE_TABLE = [0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 4, 5]; // LZMA kStateUpdate
  *   distance 0xFFFFFFFF returns early.
  * Returns Uint8Array of the decompressed bytes (Y[1..#Y] — slot 0 excluded).
  */
-export function lzmaDecode(input, maxOutBytes = 128 * 1024 * 1024) {
+export function lzmaDecode(input) {
   let E = 0;                       // input position (pre-increment, 0-based)
   const L = input.length;
   let X = 0xFFFFFFFF;              // range
@@ -183,7 +161,6 @@ export function lzmaDecode(input, maxOutBytes = 128 * 1024 * 1024) {
       const prevByte = out[pos];
       const litCtx = Math.floor(prevByte / 32) % 8;
       pos += 1;
-      if (pos > maxOutBytes) throw new Error('lzma output limit exceeded');
       out[pos] = state < 7
         ? tree(8, litProbs[litCtx], 256)
         : decodeLiteral(out[pos - rep0 - 1], litProbs[litCtx]);
@@ -239,7 +216,6 @@ export function lzmaDecode(input, maxOutBytes = 128 * 1024 * 1024) {
         if (rep0 >= pos) return packOut(out, pos, false);
       }
       const endPos = pos + len;
-      if (endPos > maxOutBytes) throw new Error('lzma output limit exceeded');
       for (let i = pos + 1; i <= endPos; i++) out[i] = out[i - rep0 - 1];
       pos = endPos;
     }
@@ -269,23 +245,13 @@ export function findWireBlobs(src) {
   return blobs;
 }
 
-function decompressWireStream(raw, maxOutBytes) {
-  // Check Zstd frame magic (28 B5 2F FD) first if Node zlib exposes zstdDecompressSync
-  if (raw.length >= 4 && raw[0] === 0x28 && raw[1] === 0xb5 && raw[2] === 0x2f && raw[3] === 0xfd) {
-    if (typeof zlib.zstdDecompressSync === 'function') {
-      try { return new Uint8Array(zlib.zstdDecompressSync(raw, { maxOutputLength: maxOutBytes })); } catch { /* fallback */ }
-    }
-  }
-  return lzmaDecode(raw, maxOutBytes);
-}
-
-/** Full v14.7 static unwrap: blobs → base85 → LZMA/Zstd → { vmChunk, data }. */
-export function unwrapV14Wire(src, { maxOutBytes = 64 * 1024 * 1024 } = {}) {
+/** Full v14.7 static unwrap: blobs → base85 → LZMA → { vmChunk, data }. */
+export function unwrapV14Wire(src) {
   const blobs = findWireBlobs(src);
   if (blobs.length < 2) return { error: `expected 2 LPH blobs, found ${blobs.length}` };
-  // loader order: local q,o = N(blob1), N(blob2) → s=LZMA/Zstd(q) (VM chunk), data=LZMA/Zstd(o)
-  const vmChunk = decompressWireStream(b85decode(blobs[0].text), maxOutBytes);
-  const data = decompressWireStream(b85decode(blobs[1].text), maxOutBytes);
+  // loader order: local q,o = N(blob1), N(blob2) → s=LZMA(q) (VM chunk), data=LZMA(o)
+  const vmChunk = lzmaDecode(b85decode(blobs[0].text));
+  const data = lzmaDecode(b85decode(blobs[1].text));
   return { vmChunk, data, blobs: blobs.map((b) => b.len) };
 }
 

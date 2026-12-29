@@ -1,0 +1,1 @@
+local a = 40 local b = 2 print(a + b)

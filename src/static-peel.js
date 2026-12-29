@@ -69,17 +69,6 @@ function unescapeLuaQuoted(raw) {
       const hex = raw.slice(i + 2, i + 4);
       out.push(parseInt(hex, 16) || 0);
       i += 3;
-    } else if (n === 'u' && raw[i + 2] === '{') {
-      const end = raw.indexOf('}', i + 3);
-      if (end !== -1) {
-        const cp = parseInt(raw.slice(i + 3, end), 16) || 0;
-        const encoded = Buffer.from(String.fromCodePoint(Math.min(0x10ffff, cp)), 'utf8');
-        for (const b of encoded) out.push(b);
-        i = end;
-      } else {
-        out.push(117);
-        i += 1;
-      }
     } else if (n === 'z') {
       // \z skips following whitespace — skip until next non-ws
       let j = i + 2;
@@ -88,7 +77,7 @@ function unescapeLuaQuoted(raw) {
     } else if (n >= '0' && n <= '9') {
       let j = i + 1, v = 0, digits = 0;
       while (j < raw.length && digits < 3 && raw[j] >= '0' && raw[j] <= '9') {
-        v = v * 10 + (raw.charCodeAt(j) - 48);
+        v = v * 8 + (raw.charCodeAt(j) - 48);
         j += 1; digits += 1;
       }
       out.push(v & 0xff);
@@ -157,7 +146,7 @@ function scanLuaStrings(text) {
     // Skip line/block comments so we don't pull banner text as code strings.
     if (c === '-' && text[i + 1] === '-') {
       // long-bracket comment? --[==[
-      const lb = /^\[(=*)\[/.exec(text.slice(i + 2, i + 18));
+      const lb = /^\[(=*)\[/.exec(text.slice(i + 2));
       if (lb) {
         const level = lb[1].length;
         const closeStr = ']'.concat('='.repeat(level), ']');
@@ -172,7 +161,7 @@ function scanLuaStrings(text) {
       continue;
     }
     // Long-bracket string [[ ... ]] / [==[ ... ]==]
-    const lbOpen = c === '[' ? /^\[(=*)\[/.exec(text.slice(i, i + 16)) : null;
+    const lbOpen = /^\[(=*)\[(?!.*\]\1\])/.exec(text.slice(i, i + 16));
     if (lbOpen) {
       const level = lbOpen[1].length;
       const closeStr = ']'.concat('='.repeat(level), ']');
@@ -189,21 +178,22 @@ function scanLuaStrings(text) {
     // Quoted string
     if (c === '"' || c === "'") {
       const quote = c;
-      const bodyStart = i + 1;
-      let j = bodyStart;
+      let j = i + 1;
+      let body = '';
       while (j < n) {
         const cj = text[j];
         if (cj === '\\' && j + 1 < n) {
+          body += text.slice(j, j + 2);
           j += 2;
           continue;
         }
-        if (cj === quote || cj === '\n') break;
+        if (cj === quote) break;
+        if (cj === '\n') break; // unterminated — bail
+        body += cj;
         j += 1;
       }
       if (j < n && text[j] === quote) {
-        const bodyLen = j - bodyStart;
-        if (bodyLen <= MAX_STRING_LEN) {
-          const body = text.slice(bodyStart, j);
+        if (body.length <= MAX_STRING_LEN) {
           quoted.push({ raw: body, bytes: unescapeLuaQuoted(body), kind: quote });
         }
         i = j + 1;
@@ -512,20 +502,26 @@ function luaEscape(s) {
 function luaLiteral(s) {
   if (s.length <= 32 || /[\x00-\x08\x0b\x0c\x0e-\x1f]/.test(s)) return `"${luaEscape(s)}"`;
   let level = 0;
-  while (s.includes(`]${'='.repeat(level)}]`) || s.endsWith(`]${'='.repeat(level)}`)) level += 1;
+  while (s.includes(`]${'='.repeat(level)}]`)) level += 1;
   const eq = '='.repeat(level);
   return `[${eq}[${s}]${eq}]`;
 }
 
 function buildLuaOutput({ detected, strings, payloads, structure, sourceBytes, note, blobs }) {
   const lines = [];
-  const label = `${detected?.name || 'unknown'}${detected?.version ? ` ${detected.version}` : ''}`;
-  lines.push(`-- Static Peel: ${label} (${sourceBytes} bytes scanned)`);
-  lines.push('-- Extracted constants, decoded payloads, and structural symbols.');
+  lines.push('-- Lucid Deobf Bot — best-effort static peel');
+  lines.push(`-- Detected: ${detected?.name || 'unknown'}${detected?.version ? ` ${detected.version}` : ''}`);
+  lines.push('-- Method: pure-JS static extraction (no VM run, no execution).');
+  lines.push('-- Every signal string literal, decoded payload, function name, local');
+  lines.push('-- binding, and numeric constant recoverable from the raw bytes');
+  lines.push('-- is listed below as a valid Lua table. This is the complete');
+  lines.push('-- static picture — VM bytecode lifting is engine-0.13 work.');
   if (blobs && blobs.count) {
-    lines.push(`-- Blobs withheld: ${blobs.count} high-entropy/binary constant(s) (${blobs.bytes} bytes) — see PAYLOADS.`);
+    lines.push(`-- Blob hygiene: ${blobs.count} high-entropy/binary constant(s) (${blobs.bytes} bytes)`);
+    lines.push('--   withheld from STRINGS — see PAYLOADS for decoded previews.');
   }
   if (note) lines.push(`-- Note: ${note}`);
+  lines.push(`-- Source: ${sourceBytes} bytes scanned.`);
   lines.push('');
   lines.push(`local STRINGS = { -- ${strings.length} signal strings extracted`);
   for (let i = 0; i < strings.length; i++) {

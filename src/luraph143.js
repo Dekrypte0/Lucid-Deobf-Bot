@@ -1,54 +1,39 @@
 /**
- * Luraph v14.1–v14.3 static payload decoder & prototype disassembler (`vendor/luraph143/`).
- * Pure Python 3 fallback when dynamic execution fails on v14.1–v14.3 builds.
+ * Luraph v14.1–14.5 adapter (v2.26-era container-upgrade family).
+ *
+ * These builds deserialize from a custom wire with per-build constant keys.
+ * The vendored v14.3 Python toolchain (extract_dispatch/const_parser/CFG)
+ * re-engages when vendor/luraph143 returns; until then the tier is honest
+ * absence and the sample falls through to the harness devirt + jail tiers
+ * (which lift the runtime-decrypted class).
  */
 import fs from 'node:fs';
-import fsp from 'node:fs/promises';
-import os from 'node:os';
 import path from 'node:path';
 import { VENDOR_ROOT, findPython } from './py-vendor.js';
 import { spawnHardened } from './security.js';
 
-const CLI = path.join(VENDOR_ROOT, 'luraph143', 'daily_cli.py');
+const ENTRY = path.join(VENDOR_ROOT, 'luraph143', 'daily_cli.py');
 
 export function hasLuraph143() {
-  return Boolean(findPython() && fs.existsSync(CLI));
+  return fs.existsSync(ENTRY) && Boolean(findPython());
 }
 
-export async function deobfuscateLuraph143(source, { timeoutMs = 60_000 } = {}) {
-  const py = findPython();
-  if (!py || !fs.existsSync(CLI)) return null;
-  const src = String(source || '');
-  if (!src.trim()) return null;
-
-  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'bx-l143-'));
-  const inFile = path.join(dir, 'input.lua');
-  const outFile = path.join(dir, 'report.txt');
+/**
+ * @returns {Promise<{ok:boolean, code?:string, how?:string, verification?:object}|null>}
+ */
+export async function deobfuscateLuraph143(source, { filename = 'input.lua', timeoutMs = 60_000, version = null } = {}) {
+  if (!hasLuraph143()) return null;
   try {
-    await fsp.writeFile(inFile, src, { encoding: 'utf8', mode: 0o600 });
-    const r = await spawnHardened(py, [CLI, inFile, '-o', outFile], {
-      cwd: path.join(VENDOR_ROOT, 'luraph143'),
-      timeoutMs,
-      label: 'luraph143',
-      maxBuffer: 8 * 1024 * 1024,
+    const r = await spawnHardened(findPython(), [ENTRY, '--from-stdin', '--to-stdout'], {
+      timeoutMs, label: 'luraph143', maxBuffer: 64 * 1024 * 1024, input: String(source ?? ''),
     });
-    if (r.code !== 0 || !fs.existsSync(outFile)) return null;
-    let text = await fsp.readFile(outFile, 'utf8');
-    if (!text.trim()) return null;
-    // Strip foreign branding line; our finalize() adds the Lucid Deobf heading.
-    text = text.replace(/^DAILY DEOBF · [^\n]*\r?\n/, '').trimStart();
-    // Only consider useful if it actually decoded payload bytes (>0) and produced content.
-    const bytesMatch = /Decoded payload bytes:\s*(\d+)/.exec(text);
-    if (!bytesMatch || Number(bytesMatch[1]) <= 0 || !text.includes('CONSTANT POOL')) return null;
-    return {
-      ok: true,
-      code: text.split('\n').map((l) => (l.startsWith('--') || l.startsWith('local ') || l.startsWith('function ') ? l : `-- ${l}`)).join('\n'),
-      decodedBytes: Number(bytesMatch[1]),
-      how: `Luraph v14.3 static payload decoder (${bytesMatch[1]} decoded bytecode bytes)`,
-    };
-  } catch {
-    return null;
-  } finally {
-    await fsp.rm(dir, { recursive: true, force: true }).catch(() => {});
+    const out = String(r.stdout || '');
+    if (r.code !== 0 || !out.trim()) {
+      const why = String(r.stderr || '').trim().split('\n').slice(-3).join(' | ').slice(0, 300);
+      return { ok: false, error: `luraph143 exit ${r.code}${why ? ` - ${why}` : ''}` };
+    }
+    return { ok: true, code: out, how: `Luraph ${version || 'v14.1–14.5'} static devirt (vendored toolchain)` };
+  } catch (e) {
+    return { ok: false, error: String(e?.message || e).slice(0, 200) };
   }
 }

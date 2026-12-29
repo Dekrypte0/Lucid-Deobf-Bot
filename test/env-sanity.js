@@ -342,15 +342,25 @@ test('B-d11 getrawmetatable(game) reads nil → detection pcall fails cleanly (d
   assert.ok(r.ok === false, 'a readable game metatable would leak the jail instrumentation');
 });
 
-test('B-d12 UDim2.fromOffset detection reports "dtc" (detection 12)', () => {
+test('B-d12 UDim2.fromOffset is production-shaped (v2.42.0 upgrade)', () => {
+  // v2.42.0: the jail now ships real UDim2 classes (the 15.2 Path2D antitamper
+  // measures them; leaked detection 12 reads fromOffset().X.Offset). The probe
+  // that used to trip "dtc" against the old inert stub must now PASS the way
+  // it passes on a production client.
   const L = freshJail();
   const r = probeSafe(L, `
     local u = UDim2.fromOffset(10, 5)
     if u.X.Offset ~= 10 or u.Y.Offset ~= 5 then error("dtc") end
     return true
   `);
-  assert.ok(r.ok === false && r.err.includes('dtc'),
-    'inert UDim2 must trip the same check it trips on production Roblox');
+  assert.ok(r.ok === true, `expected production-shape pass, got: ${r.err.slice(0, 120)}`);
+  const s = probeSafe(L, `
+    local u = UDim2.fromScale(0.5, 0.25)
+    if u.X.Scale ~= 0.5 or u.Y.Scale ~= 0.25 or u.X.Offset ~= 0 then error("dtc") end
+    if typeof(u) ~= "UDim2" then error("dtc-type") end
+    return true
+  `);
+  assert.ok(s.ok === true, `fromScale must be UDim2-typed: ${s.err.slice(0, 120)}`);
 });
 
 test('B-d13 game:GetService("Workspace") completes (detection 13)', () => {

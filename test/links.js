@@ -75,14 +75,15 @@ check('safeFetch: blocks localhost hostname (SSRF)', async () => {
 // ---- live tests ---------------------------------------------------------------
 
 check('fetch: github blob → raw', async () => {
-  const r = await fetchFromUrl('https://github.com/LegendXD221/BypassX-Deobf-Bot/blob/main/package.json');
-  if (!r.buffer.toString('utf8').trimStart().startsWith('{')) throw new Error('not JSON');
-  if (r.filename !== 'package.json') throw new Error(`filename ${r.filename}`);
+  const r = await fetchFromUrl('https://github.com/torvalds/linux/blob/master/README');
+  // the resolver must follow the blob → raw hop and return the file text
+  if (!r.buffer.toString('utf8').includes('Linux')) throw new Error('content mismatch (blob hop)');
+  if (!/\.txt$|^README$/.test(r.filename || '')) throw new Error(`filename ${r.filename}`);
 }, live);
 
 check('fetch: direct raw URL', async () => {
-  const r = await fetchFromUrl('https://raw.githubusercontent.com/LegendXD221/BypassX-Deobf-Bot/main/README.md');
-  if (!r.buffer.toString('utf8').includes('BypassX')) throw new Error('content mismatch');
+  const r = await fetchFromUrl('https://raw.githubusercontent.com/torvalds/linux/master/README');
+  if (!r.buffer.toString('utf8').includes('Linux')) throw new Error('content mismatch');
 }, live);
 
 check('fetch: pastefy round-trip', async () => {

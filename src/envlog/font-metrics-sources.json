@@ -1,0 +1,110 @@
+{
+  "description": "Horizontal glyph advances extracted from installed Roblox fonts; no outlines or font binaries are bundled.",
+  "fonts": [
+    {
+      "name": "TitilliumWeb",
+      "file": "TitilliumWeb-Regular.ttf",
+      "sha256": "189cc1458ad1364bc49e46f5e41dc33165e2dd6d66f3df3be2f224934c413190",
+      "characters": 396,
+      "unitsPerEm": 1000,
+      "ascent": 1133,
+      "descent": -388,
+      "lineGap": 0,
+      "notices": [
+        "Copyright (c) 2009-2011 by Accademia di Belle Arti di Urbino and students of MA course of Visual design. Some rights reserved.",
+        "This Font Software is licensed under the SIL Open Font License, Version 1.1. This license is available with a FAQ at: http://scripts.sil.org/OFL",
+        "http://scripts.sil.org/OFL"
+      ]
+    },
+    {
+      "name": "SourceSans",
+      "file": "SourceSansPro-Regular.ttf",
+      "sha256": "c9868de61ff2bab0b5a3a6d01c4b76f299459f08c6ae2f2c0383b4f9f6bedbf3",
+      "characters": 1298,
+      "unitsPerEm": 1000,
+      "ascent": 984,
+      "descent": -273,
+      "lineGap": 0,
+      "notices": [
+        "Copyright 2010, 2012, 2014 Adobe Systems Incorporated (http://www.adobe.com/), with Reserved Font Name ‘Source’.",
+        "This Font Software is licensed under the SIL Open Font License, Version 1.1. This license is available with a FAQ at: http://scripts.sil.org/OFL. This Font Software is distributed on an ‘AS IS’ BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the SIL Open Font License for the specific language, permissions and limitations governing your use of this Font Software.",
+        "http://scripts.sil.org/OFL"
+      ]
+    },
+    {
+      "name": "SourceSansBold",
+      "file": "SourceSansPro-Bold.ttf",
+      "sha256": "9cbab47276fc04c65ac78098e9a2069c55e26f21701b29092734ce4e830f80fb",
+      "characters": 1298,
+      "unitsPerEm": 1000,
+      "ascent": 984,
+      "descent": -273,
+      "lineGap": 0,
+      "notices": [
+        "Copyright 2010, 2012, 2014 Adobe Systems Incorporated (http://www.adobe.com/), with Reserved Font Name ‘Source’.",
+        "This Font Software is licensed under the SIL Open Font License, Version 1.1. This license is available with a FAQ at: http://scripts.sil.org/OFL. This Font Software is distributed on an ‘AS IS’ BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the SIL Open Font License for the specific language, permissions and limitations governing your use of this Font Software.",
+        "http://scripts.sil.org/OFL"
+      ]
+    },
+    {
+      "name": "SourceSansSemibold",
+      "file": "SourceSansPro-Semibold.ttf",
+      "sha256": "3ba5c382a7ee6a8831bdf90192addceabe6db4278a679e67fe7e9c0226b729cf",
+      "characters": 1298,
+      "unitsPerEm": 1000,
+      "ascent": 984,
+      "descent": -273,
+      "lineGap": 0,
+      "notices": [
+        "Copyright 2010, 2012, 2014 Adobe Systems Incorporated (http://www.adobe.com/), with Reserved Font Name ‘Source’.",
+        "This Font Software is licensed under the SIL Open Font License, Version 1.1. This license is available with a FAQ at: http://scripts.sil.org/OFL. This Font Software is distributed on an ‘AS IS’ BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the SIL Open Font License for the specific language, permissions and limitations governing your use of this Font Software.",
+        "http://scripts.sil.org/OFL"
+      ]
+    },
+    {
+      "name": "SourceSansLight",
+      "file": "SourceSansPro-Light.ttf",
+      "sha256": "3eb3ad852d98c139c78064804524d0d2472b3efb872dc176b217fb57ae6a6f78",
+      "characters": 1298,
+      "unitsPerEm": 1000,
+      "ascent": 984,
+      "descent": -273,
+      "lineGap": 0,
+      "notices": [
+        "Copyright 2010, 2012, 2014 Adobe Systems Incorporated (http://www.adobe.com/), with Reserved Font Name ‘Source’.",
+        "This Font Software is licensed under the SIL Open Font License, Version 1.1. This license is available with a FAQ at: http://scripts.sil.org/OFL. This Font Software is distributed on an ‘AS IS’ BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the SIL Open Font License for the specific language, permissions and limitations governing your use of this Font Software.",
+        "http://scripts.sil.org/OFL"
+      ]
+    },
+    {
+      "name": "SourceSansItalic",
+      "file": "SourceSansPro-It.ttf",
+      "sha256": "1b78bc1c8104348e13fcc043331926f818ce290556350b1a90a735fe038c73d4",
+      "characters": 677,
+      "unitsPerEm": 1000,
+      "ascent": 984,
+      "descent": -273,
+      "lineGap": 0,
+      "notices": [
+        "Copyright 2010, 2012, 2014 Adobe Systems Incorporated (http://www.adobe.com/), with Reserved Font Name ‘Source’.",
+        "This Font Software is licensed under the SIL Open Font License, Version 1.1. This license is available with a FAQ at: http://scripts.sil.org/OFL. This Font Software is distributed on an ‘AS IS’ BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the SIL Open Font License for the specific language, permissions and limitations governing your use of this Font Software.",
+        "http://scripts.sil.org/OFL"
+      ]
+    },
+    {
+      "name": "Code",
+      "file": "Inconsolata-Regular.ttf",
+      "sha256": "346eff8b8292ef2b8026cf1dbea3fc0c79eba444270d38d73da895ddcba74e15",
+      "characters": 290,
+      "unitsPerEm": 1000,
+      "ascent": 859,
+      "descent": -190,
+      "lineGap": 0,
+      "notices": [
+        "Copyright (c) 2006-2012, Raph Levien (firstname.lastname@gmail.com), Copyright (c) 2011-2012, Cyreal (cyreal.org)",
+        "This Font Software is licensed under the SIL Open Font License, Version 1.1. This license is available with a FAQ at: http://scripts.sil.org/OFL",
+        "http://scripts.sil.org/OFL"
+      ]
+    }
+  ]
+}

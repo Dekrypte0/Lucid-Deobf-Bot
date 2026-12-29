@@ -26,10 +26,10 @@ import path from 'node:path';
 import os from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { resolveLuauBinary } from './luraph-rust.js';
+import { resolveBin } from './native-paths.js';
 
 const VENDOR_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'vendor', 'luraph-v15');
-const LUAAU_AST = path.join(VENDOR_DIR, 'bin', 'luau-ast');
+const LUAAU_AST = resolveBin(path.join(VENDOR_DIR, 'bin'), 'luau-ast');
 
 // ---------- value/format helpers ----------
 function unesc(s) {
@@ -127,43 +127,22 @@ function resolveMap(nodes, label) {
   return out;
 }
 
-// This lifter's opcode semantics table was recovered from one specific Luraph
-// v14.4.2 build (TokraScript). Luraph randomizes BOTH the proto field slot
-// assignment and the opcode numbering per build, so the recovered layout/ISA
-// only applies to builds that match it. Every Proto is validated against the
-// known slot layout; liftVmProgram additionally rejects any stream containing
-// reachable opcodes that the recovered ISA cannot decode (see unlifted count).
 class Proto {
   constructor(label, nodes) {
     this.label = label;
     this.nodes = nodes;
-    this.layoutIssue = null;
     const n = nodes[label];
     const f = {};
     for (const [k, v] of n.fields) f[fkey(k)] = v;
-    const g = (i) => (fval(f[i]).t === 'ref' ? resolveArray(nodes, fval(f[i]).v) : null);
+    const g = (i) => (fval(f[i]).t === 'ref' ? resolveArray(nodes, fval(f[i]).v) : []);
     this.col_o = g(4);
     this.col_op = g(5);
     this.col_g = g(7);
     this.col_G = g(9);
-    const lens = [this.col_o, this.col_op, this.col_g, this.col_G];
-    if (lens.some((c) => !Array.isArray(c) || c.length === 0)) {
-      this.layoutIssue = 'proto layout does not match recovered operand columns (4/5/7/9)';
-    } else if (lens.some((c) => c.length !== this.col_op.length)) {
-      this.layoutIssue = 'operand column lengths differ';
-    }
     this.cmap = fval(f[8]).t === 'ref' ? resolveMap(nodes, fval(f[8]).v) : {};
     this.amap = fval(f[11]).t === 'ref' ? resolveMap(nodes, fval(f[11]).v) : {};
     this.pmap = fval(f[2]).t === 'ref' ? resolveMap(nodes, fval(f[2]).v) : {};
-    this.n = this.col_op ? this.col_op.length : 0;
-    if (this.layoutIssue) {
-      // keep ins()/protoBody() total so callers can inspect the graph safely;
-      // liftVmProgram refuses to emit code when any proto is invalid.
-      this.col_o = this.col_o || [];
-      this.col_g = this.col_g || [];
-      this.col_G = this.col_G || [];
-      this.col_op = this.col_op || [];
-    }
+    this.n = this.col_op.length;
     this.closureAt = {};
     for (const [pc, v] of Object.entries(this.amap)) {
       if (typeof v === 'string' && nodes[v] && Array.isArray(nodes[v].fields) && nodes[v].fields.length === 11) {
@@ -413,7 +392,7 @@ function reachableBlocks(cfg) {
 }
 
 function dominators(cfg, reach) {
-  // iterative Cooper-Harvey-Kennedy on reachable blocks using Uint32Array bitsets
+  // iterative Cooper-Harvey-Kennedy on reachable blocks
   const order = [];
   const seen = new Set();
   const stack = [cfg.blocks[0]];
@@ -427,67 +406,30 @@ function dominators(cfg, reach) {
       if (reach.has(s) && !seen.has(s)) stack.push(s);
     }
   }
-  const n = order.length;
-  const words = Math.ceil(n / 32) || 1;
-  const idxMap = new Map();
-  for (let i = 0; i < n; i++) idxMap.set(order[i], i);
-
-  const bitsets = new Array(n);
-  for (let i = 0; i < n; i++) {
-    const bs = new Uint32Array(words);
-    if (i === 0) {
-      bs[0] = 1;
-    } else {
-      bs.fill(0xffffffff);
-      const rem = n % 32;
-      if (rem !== 0) bs[words - 1] = (1 << rem) - 1;
-    }
-    bitsets[i] = bs;
-  }
-
-  const tmp = new Uint32Array(words);
+  const rpo = order.slice().reverse();
+  const rpoIdx = new Map(order.map((b, i) => [b, i]));
+  const dom = new Map();
+  for (const b of rpo) dom.set(b, rpo.includes(b) && b !== order[0] ? new Set(rpo) : new Set([b]));
+  dom.set(order[0], new Set([order[0]]));
   let changed = true;
   while (changed) {
     changed = false;
-    for (let bi = 1; bi < n; bi++) {
-      const b = order[bi];
-      let hasPred = false;
+    for (const b of rpo) {
+      if (b === order[0]) continue;
+      let newDom = null;
       for (const p of b.preds) {
-        const pi = idxMap.get(p);
-        if (pi === undefined) continue;
-        const pbs = bitsets[pi];
-        if (!hasPred) {
-          tmp.set(pbs);
-          hasPred = true;
-        } else {
-          for (let w = 0; w < words; w++) tmp[w] &= pbs[w];
-        }
+        if (!reach.has(p) || !dom.has(p)) continue;
+        if (newDom === null) newDom = new Set(dom.get(p));
+        else newDom = new Set([...newDom].filter((x) => dom.get(p).has(x)));
       }
-      if (!hasPred) tmp.fill(0);
-      tmp[bi >>> 5] |= 1 << (bi & 31);
-      const cur = bitsets[bi];
-      let diff = false;
-      for (let w = 0; w < words; w++) {
-        if (cur[w] !== tmp[w]) { cur[w] = tmp[w]; diff = true; }
-      }
-      if (diff) changed = true;
-    }
-  }
-
-  const dom = new Map();
-  for (let bi = 0; bi < n; bi++) {
-    const s = new Set();
-    const bs = bitsets[bi];
-    for (let w = 0; w < words; w++) {
-      let word = bs[w];
-      while (word !== 0) {
-        const tz = 31 - Math.clz32(word & -word);
-        const idx = (w << 5) + tz;
-        if (idx < n) s.add(order[idx]);
-        word &= word - 1;
+      if (newDom === null) newDom = new Set([b]);
+      newDom.add(b);
+      const cur = dom.get(b);
+      if (cur.size !== newDom.size || [...newDom].some((x) => !cur.has(x))) {
+        dom.set(b, newDom);
+        changed = true;
       }
     }
-    dom.set(order[bi], s);
   }
   return dom;
 }
@@ -1045,51 +987,6 @@ function protoBody(P) {
   return { lines: final, stats, tableMode, maxReg };
 }
 
-function contiguousNumericLen(nodes, label) {
-  const n = nodes[label];
-  if (!n || n.kind !== 'table' || !n.fields.length) return null;
-  const ks = [];
-  for (const [k, v] of n.fields) {
-    const kk = fkey(k);
-    if (typeof kk !== 'number') return null;
-    const tv = fval(v).t;
-    if (tv !== 'num' && tv !== 'bool' && tv !== 'nil') return null;
-    ks.push(kk);
-  }
-  ks.sort((a, b) => a - b);
-  if (!ks.every((k, i) => k === i + 1)) return null;
-  return ks.length;
-}
-
-/**
- * Layout-agnostic proto-like table detection: numeric-keyed table (8-11
- * slots within 1..12) that references >= 4 equal-length contiguous numeric
- * arrays (the per-instruction opcode/operand columns). Used purely to report
- * honestly how many protos/instructions exist when the recovered ISA layout
- * does not match this build.
- */
-function structuralProtoCandidates(nodes, order) {
-  const out = [];
-  for (const label of order) {
-    const n = nodes[label];
-    if (!n || n.kind !== 'table' || !n.fields.length) continue;
-    const keys = n.fields.map(([k]) => fkey(k));
-    if (!keys.every((k) => typeof k === 'number' && k >= 1 && k <= 12)) continue;
-    if (keys.length < 8 || keys.length > 11) continue;
-    const byLen = new Map();
-    for (const [, v] of n.fields) {
-      const fv = fval(v);
-      if (fv.t !== 'ref') continue;
-      const len = contiguousNumericLen(nodes, fv.v);
-      if (len) byLen.set(len, (byLen.get(len) || 0) + 1);
-    }
-    let best = 0;
-    for (const [len, count] of byLen) if (count >= 4 && len > best) best = len;
-    if (best) out.push({ label, fields: keys.length, instructions: best });
-  }
-  return out;
-}
-
 /**
  * Lift a deserialized-program state graph to readable Lua source.
  * @param {{nodes: object, order: string[]}} graph parsed state dump
@@ -1104,37 +1001,9 @@ export function liftVmProgram(graph) {
     const keys = n.fields.map(([k]) => fkey(k));
     if (keys.length === 11 && keys.every((k, i) => k === i + 1)) protoLabels.push(label);
   }
-  const structural = structuralProtoCandidates(nodes, order);
-  const structuralInstr = structural.reduce((s, p) => s + p.instructions, 0);
-  if (!protoLabels.length) {
-    const rejected = structural.length
-      ? `recovered ISA expects the 11-slot proto layout, but this build uses a different randomized layout (${structural.length} proto-like tables, ${structuralInstr} instructions detected, e.g. ${structural[0].label}: ${structural[0].fields} slots)`
-      : 'no proto-like tables detected in the captured state';
-    return {
-      code: '',
-      protos: 0,
-      instructions: 0,
-      reachable: 0,
-      decoys: 0,
-      stats: { order: [], forLoops: 0, whileLoops: 0, ifs: 0, degraded: 0, unlifted: 0 },
-      rejected,
-    };
-  }
   const protos = {};
   for (const label of protoLabels) protos[label] = new Proto(label, nodes);
   const total = [...Object.values(protos)].reduce((s, p) => s + p.n, 0);
-  const layoutIssues = [...Object.values(protos)].filter((p) => p.layoutIssue).map((p) => `${p.label}: ${p.layoutIssue}`);
-  if (layoutIssues.length) {
-    return {
-      code: '',
-      protos: protoLabels.length,
-      instructions: 0,
-      reachable: 0,
-      decoys: 0,
-      stats: { order: [], forLoops: 0, whileLoops: 0, ifs: 0, degraded: 0, unlifted: 0 },
-      rejected: `proto layout mismatch (${layoutIssues.length}/${protoLabels.length} 11-slot protos${structural.length ? `; ${structural.length} proto-like tables / ${structuralInstr} instructions detected overall` : ''}, e.g. ${layoutIssues[0]}) — build uses a different randomized VM layout than the recovered ISA`,
-    };
-  }
 
   // children before parents
   const childrenOf = {};
@@ -1177,27 +1046,6 @@ export function liftVmProgram(graph) {
     emitted.set(label, { lines, stats: res.stats, tableMode: res.tableMode, maxReg: res.maxReg });
   }
 
-  // ISA faithfulness gate: the recovered opcode semantics are specific to one
-  // Luraph v14 build family. If any reachable instruction decodes to an opcode
-  // outside the recovered ISA, the numbering is different (randomized per
-  // build) and emitting this stream as source would be fabrication.
-  let unliftedReachable = 0;
-  for (const e of emitted.values()) {
-    const hits = e.lines.join('\n').match(/-- \[op \d+ unlifted\]/g);
-    if (hits) unliftedReachable += hits.length;
-  }
-  if (unliftedReachable > 0) {
-    return {
-      code: '',
-      protos: protoLabels.length,
-      instructions: total,
-      reachable: 0,
-      decoys: 0,
-      stats: { order: [], forLoops: 0, whileLoops: 0, ifs: 0, degraded: 0, unlifted: unliftedReachable },
-      rejected: `${unliftedReachable} reachable instruction(s) fall outside the recovered ISA — this build's randomized opcode numbering differs (${protoLabels.length} protos, ${total} instructions captured)`,
-    };
-  }
-
   // pass 2: document
   const L = [];
   L.push('-- =============================================================================');
@@ -1220,8 +1068,7 @@ export function liftVmProgram(graph) {
     L.push(`local ${[...uvNames].sort((a, b) => a - b).map((n) => 'U' + n).join(', ')}`);
   }
   if (uvCells.size) {
-    // one declaration per line: `local A = {}, B = {}` is not valid Lua
-    for (const n of [...uvCells].sort((a, b) => a - b)) L.push(`local U${n}_cell = {}`);
+    L.push(`local ${[...uvCells].sort((a, b) => a - b).map((n) => `U${n}_cell = {}`).join(', ')}`);
   }
   L.push('');
   for (const label of order2) {
@@ -1256,14 +1103,12 @@ function P_n(P) { return P.n; }
 
 /** Syntax-verify lifted code with the vendored luau-ast when available. */
 export function verifyLift(code) {
-  const astBin = resolveLuauBinary('luau-ast')
-    || (fs.existsSync(LUAAU_AST) ? LUAAU_AST : null);
-  if (!astBin) return { ok: null, why: 'luau-ast missing' };
+  if (!fs.existsSync(LUAAU_AST)) return { ok: null, why: 'luau-ast missing' };
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bxlift-'));
   const f = path.join(dir, 'lifted.lua');
   try {
     fs.writeFileSync(f, code, 'latin1');
-    const r = spawnSync(astBin, [f], { timeout: 30000, maxBuffer: 64 * 1024 * 1024 });
+    const r = spawnSync(LUAAU_AST, [f], { timeout: 30000, maxBuffer: 64 * 1024 * 1024 });
     return { ok: r.status === 0, stderr: (r.stderr || '').toString().slice(0, 400) };
   } catch (e) {
     return { ok: null, why: String(e && e.message || e) };

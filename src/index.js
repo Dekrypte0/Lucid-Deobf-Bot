@@ -34,62 +34,83 @@ import * as db from './db.js';
 import { bootAudit as atBootAudit } from './antitamper/evidence.js';
 import { setDashboardClient, announceDashboard, initDashboardToken } from './dashboard.js';
 import { startKeepalive, markDiscordReady } from './keepalive.js';
+import { installEgressBypass } from './discord-egress.js';
+import { registerInteractHandlers } from './interact.js';
+import { initCozyEmojis } from './cozy.js';
+import { penalize } from './antitamper/selfguard.js';
 
 // HTTP keep-alive server first — Render health checks can hit /health
 // even while Discord is still connecting.
 startKeepalive();
 
-const client = new Client({
-  intents: [
+function buildClient(includeMessageContent = true) {
+  const intents = [
     GatewayIntentBits.Guilds,
     GatewayIntentBits.GuildMessages,
-    GatewayIntentBits.MessageContent, // must be enabled in the dev portal for prefix commands
-  ],
-});
+  ];
+  if (includeMessageContent) intents.push(GatewayIntentBits.MessageContent);
+  const c = new Client({ intents });
+  // v2.27.0: shared-host egress resilience — REST edge may serve Cloudflare
+  // 1015 while the wss gateway passes; the gateway-bot fallback keeps the
+  // bot able to reach ClientReady (see src/discord-egress.js).
+  installEgressBypass(c);
+  return c;
+}
+
+let client = buildClient(process.env.DISABLE_MESSAGE_CONTENT !== '1');
 
 // ---- slash registration -----------------------------------------------------
-async function registerSlashCommands() {
-  if (!CONFIG.clientId) {
+async function registerSlashCommands(c) {
+  const appId = CONFIG.clientId || c?.application?.id || c?.user?.id || '';
+  if (!appId) {
     logger.warn({}, 'CLIENT_ID missing — skipping slash registration (prefix commands still work)');
     return;
   }
-  const rest = new REST({ version: '10' }).setToken(CONFIG.discordToken);
+  const rest = new REST({ version: '10' }).setToken(CONFIG.discordToken || c?.token || '');
   const body = COMMANDS.map(toSlashJson);
   try {
     if (CONFIG.guildId) {
-      await rest.put(Routes.applicationGuildCommands(CONFIG.clientId, CONFIG.guildId), { body });
+      await rest.put(Routes.applicationGuildCommands(appId, CONFIG.guildId), { body });
       logger.info({ guild: CONFIG.guildId }, 'slash commands registered (guild)');
     }
-    await rest.put(Routes.applicationCommands(CONFIG.clientId), { body });
+    await rest.put(Routes.applicationCommands(appId), { body });
     logger.info({ count: body.length }, 'slash commands registered (global)');
   } catch (e) {
     logger.error({ err: String(e?.message || e).slice(0, 300) }, 'slash registration failed');
   }
 }
 
-client.once(Events.ClientReady, async (c) => {
-  logger.info({ user: c.user.tag, guilds: c.guilds.cache.size }, 'bot ready');
-  markDiscordReady(true);
-  setDashboardClient(c);
-  await initDashboardToken(); // DB-backed token — survives Render redeploys
-  announceDashboard();
-  atBootAudit(); // v2.25.0 AntiTamper V3: jail-shape audit → evidence store (fire-and-forget)
-  c.user.setPresence({
-    activities: [{ name: '.deobf | .lph .ms3 .ms2 +12 more | best deobf bot', type: 3 }], // 3 = WATCHING
-    status: 'online',
+function attachClientHandlers(c) {
+  // v2.30.0 — interactive engine pickers ("Choose the obfuscator" /
+  // "Choose a Luraph version" cards) — button dispatcher + TTL auto-run.
+  registerInteractHandlers(c);
+
+  c.once(Events.ClientReady, async (readyClient) => {
+    logger.info({ user: readyClient.user.tag, guilds: readyClient.guilds.cache.size }, 'bot ready');
+    markDiscordReady(true);
+    setDashboardClient(readyClient);
+    await initDashboardToken(); // DB-backed token — survives Render redeploys
+    announceDashboard();
+    atBootAudit(); // v2.25.0 AntiTamper V3: jail-shape audit → evidence store (fire-and-forget)
+    readyClient.user.setPresence({
+      activities: [{ name: '.deobf | .lph .ms3 .ms2 +13 more | Lucid Deobf', type: 3 }], // 3 = WATCHING
+      status: 'online',
+    });
+    await registerSlashCommands(readyClient);
+    // v2.35.0 — cozy emoji kit: upload custom emojis to the application set
+    // (idempotent) so every reply can use them. Never blocks startup.
+    await initCozyEmojis(readyClient).catch(() => {});
+    const engine = await probeEngine();
+    if (!engine.available) {
+      logger.warn({}, 'engine not available — runs will fail until bin/prepare-engine.js completes');
+    }
+    // Neon database (optional — fully functional without it).
+    if (db.describe().enabled) {
+      await db.init();
+    } else {
+      logger.info({}, 'DATABASE_URL not set — running without database persistence');
+    }
   });
-  await registerSlashCommands();
-  const engine = await probeEngine();
-  if (!engine.available) {
-    logger.warn({}, 'engine binary unavailable — Lua CLI stages will miss; check ENGINE_PATH or the Rust release asset');
-  }
-  // Neon database (optional — fully functional without it).
-  if (db.describe().enabled) {
-    await db.init();
-  } else {
-    logger.info({}, 'DATABASE_URL not set — running without database persistence');
-  }
-});
 
 // ---- shared dispatch --------------------------------------------------------
 
@@ -225,109 +246,94 @@ async function dispatch(cmd, ctx, rawArgs) {
 }
 
 // ---- slash interactions -----------------------------------------------------
-client.on(Events.InteractionCreate, async (interaction) => {
-  if (!interaction.isChatInputCommand()) return;
-
-  // Acknowledge before option parsing, cache lookups, and dispatch. Discord
-  // expires an interaction after 3 seconds; even context construction can
-  // throw or be delayed, so it must happen only after this ACK.
-  logger.info({ cmd: interaction.commandName, interactionId: interaction.id }, 'slash command received');
-  try {
-    await interaction.deferReply();
-    logger.debug({ cmd: interaction.commandName, interactionId: interaction.id }, 'slash command acknowledged');
-  } catch (e) {
-    logger.error({ err: String(e?.stack || e).slice(0, 600), cmd: interaction.commandName, interactionId: interaction.id }, 'slash command acknowledgement failed');
-    // If the defer failed before Discord accepted it, make one direct reply
-    // attempt so a transient ACK failure is visible instead of a silent timeout.
-    try {
-      await interaction.reply({ content: 'I could not start that command. Please try again in a moment.', ephemeral: true });
-    } catch (replyError) {
-      logger.warn({ err: String(replyError?.message || replyError).slice(0, 300), cmd: interaction.commandName, interactionId: interaction.id }, 'slash command direct acknowledgement fallback failed');
-      await interaction.channel?.send({ content: `<@${interaction.user.id}> I could not acknowledge that command. Please try again shortly.`, allowedMentions: { users: [interaction.user.id] } }).catch(() => {});
-    }
-    return;
-  }
-
-  const cmd = commandByName(interaction.commandName);
-  if (!cmd) {
-    await interaction.editReply('I could not find that command. Please remove and re-add the bot commands.').catch(() => {});
-    return;
-  }
-
-  let ctx;
-  try {
-    ctx = makeCtx({ interaction, client });
+  c.on(Events.InteractionCreate, async (interaction) => {
+    if (!interaction.isChatInputCommand()) return;
+    const cmd = commandByName(interaction.commandName);
+    if (!cmd) return;
+    const ctx = makeCtx({ interaction, client: c });
     ctx.args = [];
-    await dispatch(cmd, ctx, ctx.args);
-  } catch (e) {
-    logger.error({ err: String(e?.stack || e).slice(0, 600), cmd: cmd.name }, 'slash command crashed');
-    const message = errorReply('Unexpected error', String(e?.message || e).slice(0, 500));
     try {
-      if (ctx) await ctx.reply(message);
-      else await interaction.editReply(message);
-    } catch { /* reply already sent or interaction expired */ }
-  }
-});
-
-// ---- prefix commands --------------------------------------------------------
-client.on(Events.MessageCreate, async (message) => {
-  try {
-    if (message.author?.bot || message.webhookId || message.system || !message.content) return;
-    // Fast synchronous prefix lookup — zero DB latency on regular chat messages.
-    let prefix = CONFIG.prefix;
-    if (message.guildId) {
-      const peek = db.peekGuildPrefix(message.guildId);
-      if (peek.hit) {
-        prefix = peek.prefix || CONFIG.prefix;
-      } else {
-        // Cold cache: if the message doesn't even start with a short prefix candidate, warm in background.
-        if (message.content.startsWith(CONFIG.prefix)) {
-          db.getGuildSettings(message.guildId).catch(() => {});
-        } else {
-          prefix = (await db.guildPrefix(message.guildId)) || CONFIG.prefix;
-        }
-      }
-    }
-    if (!prefix || !message.content.startsWith(prefix)) return;
-
-    const parts = message.content.slice(prefix.length).trim().split(/\s+/);
-    const name = (parts.shift() || '').toLowerCase();
-    if (!name) return;
-    const cmd = commandByName(name);
-    if (!cmd) return; // silent for unknown commands
-
-    const ctx = makeCtx({ message, client });
-    // Remaining arguments after the command name (owner tools use these).
-    ctx.args = parts;
-    // First URL in the arguments → link input (`.deobf <url>`).
-    ctx.url = parts.find(looksLikeUrl) || null;
-    // Resolve a reply-target attachment or link so `.deobf` works as a reply.
-    if (!ctx.attachments.length && !ctx.url && message.reference?.messageId) {
-      try {
-        const ref = await message.channel.messages.fetch(message.reference.messageId);
-        if (ref?.attachments?.size) ctx.attachments.push(...ref.attachments.values());
-        else if (ref?.content) ctx.url = ref.content.split(/\s+/).find(looksLikeUrl) || null;
-      } catch { /* reference gone */ }
-    }
-    ctx.prefix = prefix;
-
-    try {
+      // Beat Discord's 3-second interaction ACK deadline BEFORE any DB/network work on heavy commands.
+      if (cmd.heavy) await ctx.defer();
       await dispatch(cmd, ctx, ctx.args);
     } catch (e) {
-      logger.error({ err: String(e?.stack || e).slice(0, 600), cmd: cmd.name }, 'prefix command crashed');
-      await ctx.send(errorReply('Unexpected error', String(e?.message || e).slice(0, 500))).catch(() => {});
+      logger.error({ err: String(e?.stack || e).slice(0, 600), cmd: cmd.name }, 'slash command crashed');
+      try {
+        await ctx.reply(errorReply('Unexpected error', String(e.message || e).slice(0, 500)));
+      } catch { /* reply already sent */ }
     }
-  } catch (e) {
-    logger.error({ err: String(e?.stack || e).slice(0, 600) }, 'prefix handler crashed');
-  }
-});
+  });
+
+// ---- prefix commands --------------------------------------------------------
+  c.on(Events.MessageCreate, async (message) => {
+    try {
+      if (message.author?.bot || message.webhookId || message.system || !message.content) return;
+      let rawContent = message.content;
+      const botId = c.user?.id;
+      if (botId) {
+        rawContent = rawContent.replace(new RegExp(`^<@!?${botId}>\\s*`), '');
+      }
+      if (!rawContent) return;
+      // Fast synchronous prefix lookup — zero DB latency on regular chat messages.
+      let prefix = CONFIG.prefix;
+      if (message.guildId) {
+        const peek = db.peekGuildPrefix(message.guildId);
+        if (peek.hit) {
+          prefix = peek.prefix || CONFIG.prefix;
+        } else {
+          // Cold cache: if the message doesn't even start with a short prefix candidate, warm in background.
+          if (rawContent.startsWith(CONFIG.prefix)) {
+            db.getGuildSettings(message.guildId).catch(() => {});
+          } else {
+            prefix = (await db.guildPrefix(message.guildId)) || CONFIG.prefix;
+          }
+        }
+      }
+      if (!prefix || !rawContent.startsWith(prefix)) return;
+
+      const parts = rawContent.slice(prefix.length).trim().split(/\s+/);
+      const name = (parts.shift() || '').toLowerCase();
+      if (!name) return;
+      const cmd = commandByName(name);
+      if (!cmd) return; // silent for unknown commands
+
+      const ctx = makeCtx({ message, client: c });
+      // Remaining arguments after the command name (owner tools use these).
+      ctx.args = parts;
+      // First URL in the arguments → link input (`.deobf <url>`).
+      ctx.url = parts.find(looksLikeUrl) || null;
+      // Resolve a reply-target attachment or link so `.deobf` works as a reply.
+      if (!ctx.attachments.length && !ctx.url && message.reference?.messageId) {
+        try {
+          const ref = await message.channel.messages.fetch(message.reference.messageId);
+          if (ref?.attachments?.size) ctx.attachments.push(...ref.attachments.values());
+          else if (ref?.content) ctx.url = ref.content.split(/\s+/).find(looksLikeUrl) || null;
+        } catch { /* reference gone */ }
+      }
+      ctx.prefix = prefix;
+
+      try {
+        await dispatch(cmd, ctx, ctx.args);
+      } catch (e) {
+        logger.error({ err: String(e?.stack || e).slice(0, 600), cmd: cmd.name }, 'prefix command crashed');
+        await ctx.send(errorReply('Unexpected error', String(e?.message || e).slice(0, 500))).catch(() => {});
+      }
+    } catch (e) {
+      logger.error({ err: String(e?.stack || e).slice(0, 600) }, 'prefix handler crashed');
+    }
+  });
+}
+
+attachClientHandlers(client);
 
 // ---- lifecycle --------------------------------------------------------------
 process.on('unhandledRejection', (reason) => {
   logger.error({ err: String(reason?.stack || reason).slice(0, 600) }, 'unhandled rejection');
+  penalize('unhandled-rejection', 1);
 });
 process.on('uncaughtException', (err) => {
   logger.error({ err: String(err?.stack || err).slice(0, 600) }, 'uncaught exception');
+  penalize('uncaught-exception', 2);
 });
 
 // ---- Discord login: resilient retry, never exit ----------------------------
@@ -359,8 +365,16 @@ function currentToken() {
         await client.login(token);
         return; // gateway up — Events handlers take it from here
       } catch (e) {
-        console.error(`Discord login failed: ${String(e?.message || e).slice(0, 300)} — retrying in 30s`);
+        const msg = String(e?.message || e).slice(0, 300);
         try { client.destroy(); } catch { /* not connected yet */ }
+        penalize('login-failed', 1);
+        if (/disallowed intents/i.test(msg) && client.options.intents.has(GatewayIntentBits.MessageContent)) {
+          logger.warn({}, 'MessageContent intent disabled in Discord Dev Portal — retrying without privileged intent (slash & @mention commands active)');
+          client = buildClient(false);
+          attachClientHandlers(client);
+          continue;
+        }
+        console.error(`Discord login failed: ${msg} — retrying in 30s`);
       }
     }
     await new Promise((r) => setTimeout(r, LOGIN_RETRY_MS));

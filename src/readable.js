@@ -24,13 +24,13 @@ import { verifyCode } from './validate.js';
 const RANK = { failed: 0, unverifiable: 1, verified: 2 };
 
 /** A pass survives only if the output parses at the same-or-better level. */
-function sameOrBetter(before, after, beforeRank = null) {
+function sameOrBetter(before, after) {
   try {
-    const aRank = beforeRank !== null ? beforeRank : (RANK[verifyCode(before, { lang: 'lua', filename: 'r.lua' }).status] ?? 0);
-    const bRank = RANK[verifyCode(after, { lang: 'lua', filename: 'r.lua' }).status] ?? 0;
-    return bRank >= aRank ? bRank : -1;
+    const a = verifyCode(before, { lang: 'lua', filename: 'r.lua' });
+    const b = verifyCode(after, { lang: 'lua', filename: 'r.lua' });
+    return (RANK[b.status] ?? 0) >= (RANK[a.status] ?? 0);
   } catch {
-    return -1;
+    return false;
   }
 }
 
@@ -213,7 +213,7 @@ function decodeStringToken(token) {
 function foldArithSegment(code) {
   // (int op int) for + - * — semantics-preserving for integers; keep a signed
   // result parenthesized so precedence can never shift.
-  let out = code.replace(/\((\d{1,9})\s*([+\-*])\s*(\d{1,9})\)/g, (_m, a, op, b) => {
+  return code.replace(/\((\d{1,9})\s*([+\-*])\s*(\d{1,9})\)/g, (_m, a, op, b) => {
     const x = Number(a);
     const y = Number(b);
     if (!Number.isSafeInteger(x) || !Number.isSafeInteger(y)) return _m;
@@ -221,15 +221,6 @@ function foldArithSegment(code) {
     if (!Number.isSafeInteger(r)) return _m;
     return r < 0 ? `(${r})` : String(r);
   });
-  // Fold constant bit32.bxor/band/bor(int, int) & bit32.bxor/bor(id, 0)
-  out = out.replace(/\bbit32\.(bxor|band|bor)\(\s*(\d{1,9})\s*,\s*(\d{1,9})\s*\)/g, (_, fn, a, b) => {
-    const x = Number(a) >>> 0;
-    const y = Number(b) >>> 0;
-    const r = fn === 'bxor' ? ((x ^ y) >>> 0) : fn === 'band' ? ((x & y) >>> 0) : ((x | y) >>> 0);
-    return String(r);
-  });
-  out = out.replace(/\bbit32\.(?:bxor|bor)\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*,\s*0\s*\)/g, '$1');
-  return out;
 }
 
 // ---- P3b: Roblox constructor normalization (unparser alignment, v2.12.0) --------
@@ -302,26 +293,19 @@ function collectNamePreferences(src, ids) {
   const idAlt = `(?:${MACHINE_NAME_RE.source})`;
   const scans = [
     // v0.Name = "hi" — the unparser's primary naming source
-    { re: new RegExp(`\\b(${idAlt})\\.Name\\s*=\\s*"([^"\\\\]{1,64})"`, 'g'), lc: false },
+    new RegExp(`\\b(${idAlt})\\.Name\\s*=\\s*"([^"\\\\]{1,64})"`, 'g'),
     // v0 = Instance.new("ScreenGui") — class-based fallback, lcfirst
-    { re: new RegExp(`\\b(${idAlt})\\s*=\\s*Instance\\.new\\(\\s*"([^"\\\\]{1,64})"\\s*\\)`, 'g'), lc: true },
-    // v0 = game:GetService("Players") or obj.GetService(obj, "Players")
-    { re: new RegExp(`\\b(${idAlt})\\s*=\\s*[A-Za-z_][A-Za-z0-9_.]*[:.]GetService\\(\\s*(?:[A-Za-z_][A-Za-z0-9_]*\\s*,\\s*)?"([^"\\\\]{1,64})"\\s*\\)`, 'g'), lc: true },
-    // v0 = x:WaitForChild("Humanoid") / FindFirstChild / FindFirstChildOfClass
-    { re: new RegExp(`\\b(${idAlt})\\s*=\\s*[A-Za-z_][A-Za-z0-9_.]*[:.](?:WaitForChild|FindFirstChild|FindFirstChildOfClass)\\(\\s*(?:[A-Za-z_][A-Za-z0-9_]*\\s*,\\s*)?"([^"\\\\]{1,64})"\\s*\\)`, 'g'), lc: true },
-    // v0 = Players.LocalPlayer → localPlayer
-    { re: new RegExp(`\\b(${idAlt})\\s*=\\s*[A-Za-z_][A-Za-z0-9_.]*\\.(LocalPlayer)\\b`, 'g'), fn: () => 'localPlayer' },
-    // v0 = Vector3.new(...) / Color3.* / UDim2.* / CFrame.*
-    { re: new RegExp(`\\b(${idAlt})\\s*=\\s*(Vector3|Color3|UDim2|CFrame)\\.`, 'g'), fn: (t) => ({ Vector3: 'pos', Color3: 'color', UDim2: 'size', CFrame: 'cf' }[t]) },
+    new RegExp(`\\b(${idAlt})\\s*=\\s*Instance\\.new\\(\\s*"([^"\\\\]{1,64})"\\s*\\)`, 'g'),
   ];
-  for (const s of scans) {
+  for (let si = 0; si < scans.length; si++) {
     let m;
-    while ((m = s.re.exec(src)) !== null) {
+    while ((m = scans[si].exec(src)) !== null) {
       const id = m[1];
       if (!ids.has(id) || prefs.has(id)) continue;
-      const raw = s.fn ? s.fn(m[2]) : sanitizePreferred(m[2]);
+      const raw = sanitizePreferred(m[2]);
       if (!raw || raw === id) continue;
-      if (s.lc) {
+      if (si === 1) {
+        // class-based: ScreenGui → screenGui (keep Part → part)
         const lc = raw.charAt(0).toLowerCase() + raw.slice(1);
         if (lc === id) continue;
         prefs.set(id, lc);
@@ -338,20 +322,12 @@ function collectNamePreferences(src, ids) {
  * gated on luaparse accepting the file. Renaming only engages when the file is
  * clearly machine-named (≥ 15 machine ids) so hand-written `l1` never moves.
  */
-function maskLuauContinueForParse(src) {
-  return mapSegments(src, ['code'], (seg) => seg.replace(/\bcontinue\b(?=[ \t]*(?:;|elseif\b|else\b|end\b|until\b|\r|\n|$))/g, 'break   '));
-}
-
 function renameMachineNames(src) {
   let ast = null;
   try {
     ast = luaparse.parse(src, { luaVersion: '5.1', ranges: false });
   } catch {
-    try {
-      ast = luaparse.parse(maskLuauContinueForParse(src), { luaVersion: '5.3', ranges: false });
-    } catch {
-      return src; // Luau or unsupported syntax — rename pass refuses, by design
-    }
+    return src; // Luau or unsupported syntax — rename pass refuses, by design
   }
   if (!ast) return src;
 
@@ -396,9 +372,9 @@ function renameMachineNames(src) {
 
   // Single combined pass — no cascading renames. Applied to CODE segments only
   // (v2.12.0 fix): renaming a machine id inside a string literal ("v0 is set")
-  // used to corrupt string data. Also never rename member-access keys (t.v0 / obj:v0).
+  // used to corrupt string data.
   const parts = [...mapping.keys()].map((k) => k.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
-  const combined = new RegExp(`(?<![.:])\\b(?:${parts.join('|')})\\b`, 'g');
+  const combined = new RegExp(`\\b(?:${parts.join('|')})\\b`, 'g');
   const segs = scanLuaSegments(src);
   let changed = false;
   for (const seg of segs) {
@@ -420,52 +396,36 @@ export function makeReadableLua(src) {
   const passes = [];
   let out = String(src ?? '');
   if (!out) return { code: out, passes };
-  let curRank = RANK[verifyCode(out, { lang: 'lua', filename: 'r.lua' }).status] ?? 0;
 
   // P1 — string-escape decode
   try {
     const next = mapSegments(out, ['string'], decodeStringToken);
-    if (next !== out) {
-      const r = sameOrBetter(out, next, curRank);
-      if (r >= 0) { out = next; curRank = r; passes.push('string-escape decode'); }
-    }
+    if (next !== out && sameOrBetter(out, next)) { out = next; passes.push('string-escape decode'); }
   } catch { /* gated out */ }
 
   // P2 — literal concat fold (across string/code/string segments)
   try {
     const segs = foldConcatSegments(scanLuaSegments(out));
     const next = reassemble(segs);
-    if (next !== out) {
-      const r = sameOrBetter(out, next, curRank);
-      if (r >= 0) { out = next; curRank = r; passes.push('literal concat fold'); }
-    }
+    if (next !== out && sameOrBetter(out, next)) { out = next; passes.push('literal concat fold'); }
   } catch { /* gated out */ }
 
   // P3 — small arithmetic fold (code segments only)
   try {
     const next = mapSegments(out, ['code'], foldArithSegment);
-    if (next !== out) {
-      const r = sameOrBetter(out, next, curRank);
-      if (r >= 0) { out = next; curRank = r; passes.push('constant arithmetic fold'); }
-    }
+    if (next !== out && sameOrBetter(out, next)) { out = next; passes.push('constant arithmetic fold'); }
   } catch { /* gated out */ }
 
   // P3b — Color3.new(N/255,…) → Color3.fromRGB(N,…) (code segments only)
   try {
     const next = mapSegments(out, ['code'], foldColor3Segment);
-    if (next !== out) {
-      const r = sameOrBetter(out, next, curRank);
-      if (r >= 0) { out = next; curRank = r; passes.push('Color3.fromRGB normalize'); }
-    }
+    if (next !== out && sameOrBetter(out, next)) { out = next; passes.push('Color3.fromRGB normalize'); }
   } catch { /* gated out */ }
 
   // P4 — machine-name rename (luaparse-gated whole-file pass)
   try {
     const next = renameMachineNames(out);
-    if (next !== out && next) {
-      const r = sameOrBetter(out, next, curRank);
-      if (r >= 0) { out = next; curRank = r; passes.push('machine-name rename'); }
-    }
+    if (next !== out && next && sameOrBetter(out, next)) { out = next; passes.push('machine-name rename'); }
   } catch { /* gated out */ }
 
   return { code: out, passes };

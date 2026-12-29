@@ -1,0 +1,1 @@
+local f = loadstring("return 18446744073709551615 + 0") print("captured chunk", f())

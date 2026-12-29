@@ -17,9 +17,6 @@
  *   accept — sibling family ids that a STRONG auto-detect may keep instead of
  *            the forced id (sub-family/version truthfulness), e.g. .ms3 keeps
  *            a positively-identified MoonSec V1 sample on the v1 engine.
- *   version — optional version pin applied when the forced family wins, e.g.
- *            .luraph_v15_2 pins 'v15.2' so bannerless builds still hit the
- *            pes-151 v15.2 lane.
  */
 
 import { serviceById } from './detect.js';
@@ -51,8 +48,8 @@ export const SERVICE_COMMANDS = [
   },
   {
     cmd: 'lph', name: 'Luraph',
-    blurb: 'Deobfuscate Any Luraph V15.x (incl. v15.2), V14.7, V14.8, And V14.9 File/URL',
-    slash: 'Deobfuscate Any Luraph V15.x (incl. v15.2), V14.7, V14.8 And V14.9 File/URL',
+    blurb: 'Deobfuscate Any Luraph V15, V14.7, V14.8, And V14.9 File/URL',
+    slash: 'Deobfuscate Any Luraph V15, V14.7, V14.8 And V14.9 File/URL',
     serviceId: 'luraph', accept: ['luraph'],
   },
   {
@@ -110,9 +107,9 @@ export const SERVICE_COMMANDS = [
     serviceId: '77fuscator',
   },
   {
-    cmd: 'goofy', name: 'Goofyscator V10',
-    blurb: 'Goofyscator V10 Deobfuscator (vendored 6-Pack devirtualizer)',
-    slash: 'Goofyscator V10 Deobfuscator (vendored 6-Pack devirtualizer)',
+    cmd: 'goofy', name: 'Goofyscator',
+    blurb: 'Goofyscator V10+ Deobfuscator',
+    slash: 'Goofyscator V10+ Deobfuscator',
     serviceId: 'goofyscator',
   },
   {
@@ -120,143 +117,6 @@ export const SERVICE_COMMANDS = [
     blurb: 'luast.clv.cloud Levels 1–3 static deobfuscator',
     slash: 'luast.clv.cloud Levels 1-3 static deobfuscator',
     serviceId: 'luast',
-  },
-  {
-    cmd: 'xh', name: 'Xhider',
-    blurb: 'Xhider static devirtualizer (.NET 8)',
-    slash: 'Deobfuscate Xhider files or URLs',
-    serviceId: 'xhider',
-  },
-  {
-    cmd: 'wyn', name: 'wYnFuscate',
-    blurb: 'Deobfuscate Any wYnFuscate File/URL',
-    slash: 'Deobfuscate Any wYnFuscate File/URL',
-    serviceId: 'wynfuscate',
-  },
-  {
-    cmd: 'luarmor', name: 'LuArmor',
-    blurb: 'Deobfuscate Any LuArmor Loader File/URL',
-    slash: 'Deobfuscate Any LuArmor Loader File/URL',
-    serviceId: 'luarmor',
-  },
-  {
-    cmd: 'guard', name: 'LuaGuard',
-    blurb: 'Deobfuscate Any Lua Guard File/URL',
-    slash: 'Deobfuscate Any Lua Guard File/URL',
-    serviceId: 'luaguard',
-  },
-  {
-    cmd: 'obfio', name: 'obfuscator.io',
-    blurb: 'obfuscator.io static deobfuscator (JS)',
-    slash: 'Deobfuscate obfuscator.io JavaScript files or URLs',
-    serviceId: 'obfuscator_io',
-  },
-  {
-    cmd: 'prostone', name: 'Prostone',
-    blurb: 'Prostone Deobfuscator — vendored AST+VM pipeline, v2.24.0 port',
-    slash: 'Prostone Deobfuscator — any Prostone file/URL',
-    serviceId: 'prostone',
-  },
-
-  // ---- v2.29.0: full-name aliases + newly supported families --------------------
-  // Same pipeline pins as the short commands above, exposed under the exact
-  // family/version names users ask for. Luraph version pins set `version` so
-  // bannerless v15.2 / v15.1 / v14.3 / v14 builds hit the right dedicated lane.
-  {
-    cmd: 'luraph_v15_2', name: 'Luraph v15.2',
-    blurb: 'Deobfuscate Any Luraph v15.2 File/URL (pes-151 CFG+SSA devirtualizer first)',
-    slash: 'Deobfuscate Any Luraph v15.2 File/URL',
-    serviceId: 'luraph', accept: ['luraph'], version: 'v15.2',
-  },
-  {
-    cmd: 'luraph_v15_1', name: 'Luraph v15.1',
-    blurb: 'Deobfuscate Any Luraph v15.1 File/URL',
-    slash: 'Deobfuscate Any Luraph v15.1 File/URL',
-    serviceId: 'luraph', accept: ['luraph'], version: 'v15.1',
-  },
-  {
-    cmd: 'luraph_v14_3', name: 'Luraph v14.3',
-    blurb: 'Deobfuscate Any Luraph v14.3 File/URL (static payload decoder + disassembler)',
-    slash: 'Deobfuscate Any Luraph v14.3 File/URL',
-    serviceId: 'luraph', accept: ['luraph', 'tokrascript'], version: 'v14.3',
-  },
-  {
-    cmd: 'luraph_v14', name: 'Luraph v14',
-    blurb: 'Deobfuscate Any Luraph v14.x File/URL (wire fast lane + v14 lifters)',
-    slash: 'Deobfuscate Any Luraph v14.x File/URL',
-    serviceId: 'luraph', accept: ['luraph', 'tokrascript'], version: 'v14',
-  },
-  {
-    cmd: 'hercules', name: 'Hercules',
-    blurb: 'Deobfuscate Any Hercules File/URL (vendored .NET 8 engine + Python fallback)',
-    slash: 'Deobfuscate Any Hercules File/URL',
-    serviceId: 'hercules',
-  },
-  {
-    cmd: 'ironveil', name: 'Ironveil',
-    blurb: 'Ironveil V1 Deobfuscator (vendored static engine)',
-    slash: 'Ironveil V1 Deobfuscator',
-    serviceId: 'ironveil',
-  },
-  {
-    cmd: 'luaobfuscator', name: 'LuaObfuscator',
-    blurb: 'Deobfuscate Any File/URL From LuaObfuscator.com',
-    slash: 'Deobfuscate Any File/URL From LuaObfuscator.com',
-    serviceId: 'luaobfuscator_com',
-  },
-  {
-    cmd: 'prometheus', name: 'Prometheus',
-    blurb: 'Prometheus-Deobfuscator (incl. VMify and WeAreDevs lineage)',
-    slash: 'Deobfuscate Prometheus / WeAreDevs files or URLs',
-    serviceId: 'prometheus', accept: ['prometheus', 'wearedevs'],
-  },
-  {
-    cmd: 'aqua', name: 'Aqua',
-    blurb: 'Aqua files (unverified signature — best-effort jailed VM harvest + static peel)',
-    slash: 'Deobfuscate Aqua files (best-effort harvest + static peel)',
-    serviceId: 'aqua',
-  },
-  {
-    cmd: 'goofyscator_v11', name: 'Goofyscator V11',
-    blurb: 'Goofyscator V11 (best-effort harvest + static peel — no V11 devirtualizer yet)',
-    slash: 'Goofyscator V11 best-effort (jailed VM harvest + static peel)',
-    serviceId: 'goofyscator_v11',
-  },
-  {
-    cmd: 'goofyscator_v10', name: 'Goofyscator V10',
-    blurb: 'Goofyscator V10 Deobfuscator (vendored 6-Pack devirtualizer)',
-    slash: 'Goofyscator V10 Deobfuscator (vendored 6-Pack devirtualizer)',
-    serviceId: 'goofyscator', accept: ['goofyscator'],
-  },
-  {
-    cmd: 'leakd', name: 'LeakD',
-    blurb: 'LeakD V.1.x files (Prostone AST+VM partial lift, harvest fallback, honestly labelled partial)',
-    slash: 'Deobfuscate LeakD files or URLs (AST partial lift + harvest fallback)',
-    serviceId: 'leakd',
-  },
-  {
-    cmd: 'fulcrum', name: 'Fulcrum (experimental)',
-    blurb: 'Fulcrum / polsec.net static SSA deobfuscator (experimental)',
-    slash: 'Fulcrum / polsec.net static deobfuscator (experimental)',
-    serviceId: 'fulcrum',
-  },
-  {
-    cmd: 'moonsec_v3', name: 'MoonSec V3 (.NET)',
-    blurb: 'MoonSec V3 Deobfuscator (.NET static devirtualizer + luadec decompiler)',
-    slash: 'Deobfuscate MoonSec V3 with the .NET static devirtualizer',
-    serviceId: 'moonsec_v3', accept: ['moonsec_v3', 'moonsec_v1'],
-  },
-  {
-    cmd: '77fuscator', name: '77fuscator (.NET 8)',
-    blurb: '77fuscator Deobfuscator (.NET 8 static engine + luadec/unluac)',
-    slash: '77fuscator Deobfuscator (.NET 8 static engine)',
-    serviceId: '77fuscator',
-  },
-  {
-    cmd: 'unluau', name: 'Unluau (Luau bytecode)',
-    blurb: 'Unluau.CLI Luau bytecode decompiler (RSB1 / raw Luau chunks)',
-    slash: 'Decompile Luau bytecode with Unluau.CLI (drop it in deobfuscators/unluau/dist/)',
-    serviceId: 'unluau',
   },
 ];
 

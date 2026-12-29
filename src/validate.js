@@ -62,7 +62,13 @@ export function verifyCode(code, { lang = null, filename = '' } = {}) {
         return { status: 'verified', lang: 'luau', detail: 'Luau syntax OK (verified via Lua shim)' };
       }
     } catch { /* shim refused — original error stands */ }
-    return { status: 'failed', lang: langId, detail: first.error.slice(0, 220) };
+    // v2.39.0: native Luau grammar (continue / if-expressions / types) —
+    // the vendored lord toolchain's luau-ast, parse-only.
+    const luau = checkLuauParse(src);
+    if (luau.available && luau.ok) {
+      return { status: 'verified', lang: 'luau', detail: 'Luau syntax OK (native luau-ast parse)' };
+    }
+    return { status: 'failed', lang: langId, detail: (luau.available && luau.error ? `Luau: ${luau.error}` : first.error).slice(0, 220) };
   }
 
   if (langId === 'js') {
@@ -76,26 +82,6 @@ export function verifyCode(code, { lang = null, filename = '' } = {}) {
   }
 
   return { status: 'unverifiable', lang: langId || '—', detail: 'no parser for this language yet' };
-}
-
-/**
- * Reject comment-only placeholders and empty shell skeletons such as
- * `local function main() end return main()` (e.g. LuaObfuscator's
- * "-- empty chunk" or a static deobf that produced no body). Engine lanes
- * use this so a non-recovery falls through instead of being delivered as a hit.
- */
-export function hasSubstantiveLua(code) {
-  let s = String(code || '')
-    .replace(/--\[(=*)\[[\s\S]*?\]\1\]/g, '')
-    .replace(/--[^\n]*/g, '');
-  // Drop function headers; any real body remains behind and is checked below.
-  s = s.replace(/\b(?:local\s+)?function\s+[A-Za-z_]\w*\s*\([^)]*\)/g, '');
-  // Drop bare `return name()` / `return name` tails left by empty shells.
-  s = s.replace(/\breturn\s*[A-Za-z_]\w*\s*(?:\(\s*\))?\s*;?/g, '');
-  const stripped = s
-    .replace(/\b(?:local|end|do|then|else|elseif|if|and|or|not|nil|true|false)\b/g, '')
-    .replace(/[\s;(),=]/g, '');
-  return /[A-Za-z0-9_"'{}[\]]/.test(stripped);
 }
 
 export function guessVerifyLang(src, filename = '') {
@@ -116,97 +102,6 @@ export function guessVerifyLang(src, filename = '') {
  * preference order (largest first per engine output).
  * @returns {{ chosen: {name, buffer}|null, verification, attempts: [] }}
  */
-const PROBE_OBJECTS = 'Folder|ScreenGui|Frame|Path2D|ImageButton|TextLabel|TextButton|TextBox';
-const PROBE_NEW = new RegExp(`^(?:local\\s+(\\w+)\\s*=\\s*)?Instance\\.new\\("(?:${PROBE_OBJECTS})"(?:,.*)?\\)$`);
-const PROBE_SERVICE = /^local\s+(\w+)\s*=\s*game:GetService\("(?:HttpService|RunService)"\)$/;
-const PROBE_CONNECT = /^local\s+(\w+)\s*=\s*.+\.\w+:Connect\(function\([^)]*\)\s*$/;
-const PROBE_SIGNAL_CONNECT = /^(?:game|workspace)\.[A-Za-z_]\w*:Connect\(function\([^)]*\)\s*$/;
-const PROBE_TASK = /^task\.(?:spawn|delay|defer)\((?:[^)]*,\s*)?function\([^)]*\)\s*$/;
-const PROBE_WAIT = /^(?:task\.wait|(?:game|workspace)\.[A-Za-z_]\w*:Wait)\([^)]*\)$/;
-
-/**
- * True when a recovered artifact is *only* Luraph's injected anti-analysis
- * probe suite (throwaway Folder/ScreenGui/Frame/Path2D trees, empty task
- * callbacks, immediate signal connect/disconnect pairs, HttpService/RunService
- * touch probes). Luraph plants this at the top of protected builds; an
- * emulator that aborts after the probes produces a syntactically valid file
- * that contains no user payload at all. Delivering it as "recovered source"
- * or keeping it as the only partial would hide the real build's absence.
- * Narrow on purpose: any unrecognised statement, any non-probe receiver, or
- * fewer than two probe signatures => false.
- */
-export function isProbeOnlyTrace(code) {
-  const lines = String(code || '').split(/\r?\n/);
-  const probeVars = new Set();
-  let signatures = 0;
-  let strong = 0;
-  let statements = 0;
-  for (let i = 0; i < lines.length; i++) {
-    const t = lines[i].trim();
-    if (!t || t.startsWith('--')) continue;
-    statements += 1;
-    if (PROBE_TASK.test(t)) {
-      signatures += 1;
-      strong += 1;
-      let j = i + 1;
-      while (j < lines.length && lines[j].trim() !== 'end)') {
-        const inner = lines[j].trim();
-        if (inner && !inner.startsWith('--') && inner !== 'end)' && !PROBE_WAIT.test(inner)) return false;
-        j += 1;
-      }
-      if (j >= lines.length) return false;
-      i = j;
-      continue;
-    }
-    const conn = PROBE_CONNECT.exec(t);
-    if (conn || PROBE_SIGNAL_CONNECT.test(t)) {
-      if (conn) probeVars.add(conn[1]);
-      signatures += 1;
-      strong += 1;
-      let j = i + 1;
-      while (j < lines.length && lines[j].trim() !== 'end)') {
-        const inner = lines[j].trim();
-        if (inner && !inner.startsWith('--') && inner !== 'end)') return false;
-        j += 1;
-      }
-      if (j >= lines.length) return false;
-      i = j;
-      continue;
-    }
-    const neu = PROBE_NEW.exec(t);
-    if (neu) {
-      if (neu[1]) probeVars.add(neu[1]);
-      signatures += 1;
-      // A bare `Instance.new("Folder")` statement or a Path2D probe instance
-      // is distinctive of Luraph's fingerprint suite, not ordinary GUI code.
-      if (!neu[1] || /Instance\.new\("Path2D"/.test(t)) strong += 1;
-      continue;
-    }
-    const svc = PROBE_SERVICE.exec(t);
-    if (svc) {
-      probeVars.add(svc[1]);
-      signatures += 1;
-      continue;
-    }
-    if (PROBE_WAIT.test(t)) {
-      signatures += 1;
-      if (!/^task\.wait/.test(t)) strong += 1;
-      continue;
-    }
-    const recv = /^(\w+)\s*[.:[]/.exec(t);
-    const assignRecv = /^(\w+)\./.exec(t);
-    // Calls with callback bodies (e.g. a real UI's MouseButton1Click handler)
-    // are user code, not probe-suite statements.
-    if ((recv && probeVars.has(recv[1])) || (assignRecv && probeVars.has(assignRecv[1]))) {
-      if (/\bfunction\b|:Connect\(/.test(t)) return false;
-      signatures += 1;
-      continue;
-    }
-    return false;
-  }
-  return statements > 0 && signatures >= 2 && strong >= 1;
-}
-
 export function verifyBest(candidates, { lang = null } = {}) {
   const attempts = [];
   let fallback = null;
@@ -227,3 +122,112 @@ export function verifyBest(candidates, { lang = null } = {}) {
   }
   return { chosen: null, verification: null, attempts };
 }
+
+// ---- v2.27.0 dual-grammar deep gate ------------------------------------------
+// The FINAL delivered bytes get BOTH grammars: fengari parse (above) AND the
+// native C Lua loadfile() compile (vendored lua5.4 / lua5.3 / luajit — never
+// executed, hard cap). BX_VERIFY_BYTES (MB) lifts the silent 3MB ceiling for
+// big deliveries. Non-fatal by design: a native timeout/refusal never blocks
+// delivery — it downgrades the verdict to "unverifiable (native)".
+
+import fs from 'node:fs';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { resolveBin } from './native-paths.js';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const RUNTIMES = path.join(HERE, '..', 'vendor', 'runtimes');
+const NATIVE_BINARIES = [
+  path.join(RUNTIMES, 'lua5.4', 'lua'),
+  path.join(RUNTIMES, 'lua5.3', 'lua'),
+  path.join(RUNTIMES, 'luajit', 'luajit'),
+];
+// v2.39.0: the vendored Luau CLI (lord toolchain) — luau-ast is a full
+// Luau parse-only gate (continue, if-expressions, compound assigns, types).
+const LUAU_AST = process.env.LUAU_AST_PATH
+  || resolveBin(path.join(HERE, '..', 'vendor', 'luraph-lord', 'bin'), 'luau-ast');
+
+/** Native Luau parse gate via luau-ast (output-based: the CLI exits 0 even
+ *  on parse errors, but prints "Parse errors were encountered"). */
+function checkLuauParse(code) {
+  try {
+    if (!fs.existsSync(LUAU_AST)) return { available: false };
+    const tmp = path.join(RUNTIMES, `.luau-verify-${process.pid}-${Date.now()}.luau`);
+    try {
+      fs.mkdirSync(RUNTIMES, { recursive: true });
+      fs.writeFileSync(tmp, code, { mode: 0o600 });
+      const r = spawnSync(LUAU_AST, [tmp], { timeout: 20_000, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+      const out = String(r.stdout || '');
+      if (/Parse errors were encountered/i.test(String(r.stderr || '') + out)) {
+        const first = /Parse errors were encountered:\s*\n?\s*(.+)/.exec(String(r.stderr || '') + out)?.[1];
+        return { available: true, ok: false, error: (first || 'Luau parse error').slice(0, 200) };
+      }
+      if (out.includes('"root"')) return { available: true, ok: true };
+      return { available: true, ok: false, error: 'no AST produced' };
+    } finally {
+      try { fs.unlinkSync(tmp); } catch { /* best-effort */ }
+    }
+  } catch (e) {
+    return { available: true, ok: false, error: String(e?.message || e).slice(0, 160) };
+  }
+}
+
+function deepBytesCeiling() {
+  const mb = Number(process.env.BX_VERIFY_BYTES || 0);
+  return mb > 0 ? Math.min(64, mb) * 1024 * 1024 : MAX_VERIFY_BYTES;
+}
+
+function nativeCompile(bin, code, capMs = 20_000) {
+  try {
+    if (!fs.existsSync(bin)) return { skipped: true };
+    const tmp = path.join(RUNTIMES, `.deep-verify-${process.pid}-${Date.now()}.lua`);
+    try {
+      fs.writeFileSync(tmp, code, { mode: 0o600 });
+      const r = spawnSync(bin, ['-e', `local f,e=loadfile(${JSON.stringify(tmp)}) if not f then io.stderr:write("NX:"..tostring(e)) os.exit(1) else io.write("OK") end`], {
+        timeout: capMs, encoding: 'utf8',
+        env: { PATH: process.env.PATH || '/usr/bin:/bin' },
+      });
+      if (r.status === 0 && String(r.stdout).includes('OK')) return { ok: true, bin: path.basename(path.dirname(bin)) };
+      const err = String(r.stderr || '').replace(/^NX:/, '').split('\n')[0] || `exit ${r.status}`;
+      return { ok: false, error: err.slice(0, 200), bin: path.basename(path.dirname(bin)) };
+    } finally {
+      try { fs.unlinkSync(tmp); } catch { /* best-effort */ }
+    }
+  } catch (e) {
+    return { ok: false, error: String(e?.message || e).slice(0, 160) };
+  }
+}
+
+/**
+ * Deep dual-grammar verification of the FINAL delivered text.
+ * @returns {Promise<{status:'verified'|'unverifiable'|'failed', lang, detail, deep?:object}>}
+ */
+export async function verifyCodeDeep(code, { lang = null, filename = '' } = {}) {
+  const src = String(code ?? '');
+  const base = verifyCode(src, { lang, filename });
+  const ceiling = deepBytesCeiling();
+  if (Buffer.byteLength(src, 'utf8') > ceiling) {
+    return { ...base, deep: { skipped: true, reason: 'over BX_VERIFY_BYTES ceiling' } };
+  }
+  if (base.lang !== 'lua' && base.lang !== 'luau' && !(lang === 'lua')) {
+    // JS already gets the V8 full parse; other langs have no second grammar.
+    return { ...base, deep: { skipped: true, reason: 'no second grammar for this language' } };
+  }
+  for (const bin of NATIVE_BINARIES) {
+    const r = nativeCompile(bin, src);
+    if (r.skipped) continue;
+    if (r.ok) {
+      return { status: 'verified', lang: base.lang || 'lua', detail: `dual-grammar verified (fengari + ${r.bin})`, deep: r };
+    }
+    // A native refusal with a syntax error while fengari passed is reported
+    // honestly but does not flip the verdict to failed (grammar dialect gaps).
+    return {
+      ...base,
+      deep: { ok: false, error: r.error, bin: r.bin },
+      detail: base.status === 'verified' ? `${base.detail} · native ${r.bin}: ${r.error.slice(0, 80)}` : base.detail,
+    };
+  }
+  return { ...base, deep: { skipped: true, reason: 'no native runtime present' } };
+}
+

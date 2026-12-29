@@ -66,15 +66,15 @@ export default {
     } catch { /* deliver attachment only */ }
 
     return ctx.reply(codeToolReply({
-      title: '◆ String Table',
-      subtitle: `${found.length} unique entries`,
+      title: '🔤 String table',
+      subtitle: `${found.length} unique strings`,
       factsRows: [
         { label: 'File', value: att.filename || 'file' },
         { label: 'Size', value: fmtBytes(buf.length) },
         { label: 'Strings', value: `${found.length} unique (≥${MIN_LEN} chars)` },
         ...(found.length >= MAX_STRINGS ? [{ label: 'Note', value: `capped at ${MAX_STRINGS}` }] : []),
       ],
-      note: '**Preview**\n```\n' + found.slice(0, 12).map((s) => s.replace(/\n/g, '\\n').slice(0, 90)).join('\n') + '\n```',
+      note: '**Sample**\n```\n' + found.slice(0, 12).map((s) => s.replace(/\n/g, '\\n').slice(0, 90)).join('\n') + '\n```',
       code: table,
       codeName: `strings-${att.filename || 'file'}.txt`,
       paste,

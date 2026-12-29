@@ -28,10 +28,6 @@ await check('bytecode sniffing: RSB1 Luau + \\x1bLua signatures detected, source
   assert.equal(isLuaBytecode(Buffer.from('local x = 1')), false);
   assert.equal(isLuauBytecode(Buffer.from('RSB')), false, 'too short');
   assert.equal(isLuaBytecode(null), false);
-  // Raw Luau v3-14 chunks (no RSB1 container) must sniff too.
-  assert.equal(isLuauBytecode(Buffer.from([0x0e, 0x03, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05])), true, 'raw Luau v14 chunk');
-  assert.equal(isLuauBytecode(Buffer.from([0x03, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])), true, 'raw Luau v3 chunk');
-  assert.equal(isLuauBytecode(Buffer.from([0x0f, 0x03, 0, 0, 0, 0, 0, 0])), false, 'version outside 3..14');
 });
 
 await check('graceful absence: no binary → ok:false with honest note, never throws', async () => {
@@ -51,7 +47,7 @@ await check('real Lua 5.1 bytecode decompiles to source when the binary is built
   if (!present) { console.log('    (skipped — jte binary not built in this sandbox)'); return; }
   // Compile `local a = 41 return a + 1` with luac if available; else minimal roundtrip
   const { spawnSync } = await import('node:child_process');
-  const luac = spawnSync('luac', ['-o', '-', '-'], { input: 'local a = 41\nreturn a + 1\n' });
+  const luac = spawnSync('luac', ['-o', '-', '-'], { input: 'local a = 41\nreturn a + 1\n', encoding: 'buffer' });
   if (luac.status !== 0 || !luac.stdout || luac.stdout.length < 8) {
     console.log('    (skipped — no luac to produce test bytecode)');
     return;

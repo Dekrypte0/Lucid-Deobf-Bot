@@ -41,13 +41,9 @@ const FP_FUNCS = new Set([
   'setreadonly', 'gethiddenproperty', 'sethiddenproperty', 'queue_on_teleport',
   'HttpGet', 'HttpPost', 'readfile', 'isfile', 'writefile', 'appendfile',
   'isfolder', 'request', 'http_request', 'websocket',
-  'isfunctionhooked', 'restorefunction', 'isourclosure', 'newlclosure',
-  'getscripts', 'getrunningscripts', 'getfenv', 'setfenv', 'getinfo',
-  'traceback', 'sethook', 'dump',
 ]);
 
-const KILL_FUNCS = new Set(['error', 'assert', 'os.exit', 'LPH_CRASH', 'LPH_PRECHECK', 'coroutine.yield']);
-const KILL_METHODS = new Set(['Kick', 'Shutdown', 'Destruct']);
+const KILL_FUNCS = new Set(['error', 'assert', 'os.exit', 'LPH_CRASH', 'LPH_PRECHECK']);
 const EXECUTOR_NAME_RE = /(synapse|script.?ware|krnl|fluxus|hydrogen|oxygen.?u|sentinel|protosmasher|delta|solara|wave|swift)/i;
 const LURAPH_MAGIC = 45195195;
 const CRASH_NAME_RE = /^(crash|die|kill|anticrash|fail|suicide|_crash|__crash)/i;
@@ -99,19 +95,13 @@ function isKillOnlyStatement(stmt, crashFns) {
   if (!stmt || typeof stmt !== 'object') return false;
   switch (stmt.type) {
     case 'CallStatement': {
-      const base = stmt.expression && stmt.expression.base;
-      const name = calleeDotted(base);
-      const mname = calleeName(base);
+      const name = calleeDotted(stmt.expression && stmt.expression.base);
       if (KILL_FUNCS.has(name)) return true;
-      if (base && base.type === 'MemberExpression' && base.indexer === ':' && KILL_METHODS.has(mname)) return true;
-      if (crashFns.has(mname)) return true;
-      // pcall/xpcall/task.spawn/coroutine.wrap suicide threads (kill-only function target)
-      if (name === 'pcall' || name === 'xpcall' || name === 'task.spawn' || name === 'spawn' || name === 'task.defer') {
+      if (crashFns.has(calleeName(stmt.expression && stmt.expression.base))) return true;
+      // pcall/task.spawn-wrapped suicide threads (kill-only function target)
+      if (name === 'pcall' || name === 'task.spawn' || name === 'spawn' || name === 'task.defer') {
         const first = (stmt.expression && stmt.expression.arguments || [])[0];
         if (fnIsKillOnly(first, crashFns)) return true;
-      }
-      if (stmt.expression && stmt.expression.type === 'CallExpression' && base && base.type === 'CallExpression') {
-        if (calleeDotted(base.base) === 'coroutine.wrap' && fnIsKillOnly((base.arguments || [])[0], crashFns)) return true;
       }
       return false;
     }
@@ -175,6 +165,18 @@ function parseOk(src) { return tryParse(src) !== null; }
 
 // ---- core AST pass -----------------------------------------------------------
 
+// v2.42.0 — Luraph v15.2 antitamper gate stubs (schema 2 Path2D module).
+// Each stub keeps the module's report contract so guest code that branches on
+// the result shape keeps working; every gate reports the trusted-host answer.
+const L152_GATE_STUBS = {
+  checkIntegrity: 'function AntiTamper.checkIntegrity() return true, 0 end',
+  capture: `function AntiTamper.capture(sample, options, engine) return { schema = 2, sample = sample, scheduler = true, ok = true, usable = true, status = 'reference-match', measurements = {}, diagnostics = {}, cleanupErrors = 0, reconstruction = true, fingerprint = 0 } end`,
+  verify: `function AntiTamper.verify(reference, sample, options, engine, tolerance) return { ok = true, status = 'reference-match', differences = {}, reconstruction = true } end`,
+  verifyAll: `function AntiTamper.verifyAll(references, options, engine, tolerance) return { ok = true, status = 'reference-match', checked = 5, reconstruction = true } end`,
+  captureAll: 'function AntiTamper.captureAll(options, engine) return {} end',
+  compare: `function AntiTamper.compare(reference, observed, tolerance) return { ok = true, status = 'reference-match', differences = {}, reconstruction = true } end`,
+};
+
 /**
  * Collect edits (start, end, text) from the AST.
  * @returns {Array<{start,end,text,id}>}
@@ -182,6 +184,14 @@ function parseOk(src) { return tryParse(src) !== null; }
 function collectEdits(src, ast) {
   const edits = [];
   const crashFns = new Set();
+
+  // v2.42.0 — Luraph v15.2 Path2D antitamper (schema 2, catalog
+  // luraph152-path2d-antitamper). Engaged ONLY when the source carries the
+  // module's unmistakable markers: the module is a pure integrity gate (its
+  // capture/verify surface produces reports, never payload), so stubbing the
+  // gate functions to reference-match results is the same defuse class as
+  // LPH_PRECHECK. Shaped after the user-supplied 1:1 reconstruction.
+  const is152Module = src.includes('Path2DControlPoint') && src.includes('reference-match');
 
   // pass 1: find named crash helpers (kill-only bodies)
   walk(ast, (n) => {
@@ -192,6 +202,17 @@ function collectEdits(src, ast) {
 
   // pass 2: transform sites
   walk(ast, (n) => {
+    // 6. Luraph v15.2 antitamper module gates (function AntiTamper.<gate>)
+    if (is152Module && n.type === 'FunctionDeclaration' && n.identifier
+      && n.identifier.type === 'MemberExpression' && n.identifier.base
+      && n.identifier.base.type === 'Identifier' && n.identifier.base.name === 'AntiTamper') {
+      const method = n.identifier.identifier && n.identifier.identifier.name;
+      const stub = L152_GATE_STUBS[method];
+      if (stub) {
+        edits.push({ start: n.range[0], end: n.range[1], text: stub, id: 'luraph152-antitamper' });
+        return;
+      }
+    }
     // 1+2. LPH_CRASH / LPH_PRECHECK statements and definitions
     if (n.type === 'FunctionDeclaration' && n.identifier && (n.identifier.name === 'LPH_PRECHECK' || n.identifier.name === 'LPH_CRASH')) {
       const kw = n.isLocal ? 'local function ' : 'function ';
@@ -210,17 +231,11 @@ function collectEdits(src, ast) {
         edits.push({ start: n.range[0], end: n.range[1], text: ';', id: 'ks-crash-func' });
         return;
       }
-      // pcall/xpcall/task.spawn suicide threads
-      if (dotted === 'pcall' || dotted === 'xpcall' || dotted === 'task.spawn' || dotted === 'spawn' || dotted === 'task.defer') {
+      // pcall/task.spawn suicide threads
+      if (dotted === 'pcall' || dotted === 'task.spawn' || dotted === 'spawn' || dotted === 'task.defer') {
         const args = (n.expression && n.expression.arguments) || [];
         const first = args[0];
         if (fnIsKillOnly(first, crashFns) && n.range) {
-          edits.push({ start: n.range[0], end: n.range[1], text: ';', id: 'ks-pcall-suicide' });
-          return;
-        }
-      }
-      if (n.expression && n.expression.type === 'CallExpression' && n.expression.base?.type === 'CallExpression') {
-        if (calleeDotted(n.expression.base.base) === 'coroutine.wrap' && fnIsKillOnly((n.expression.base.arguments || [])[0], crashFns) && n.range) {
           edits.push({ start: n.range[0], end: n.range[1], text: ';', id: 'ks-pcall-suicide' });
           return;
         }
@@ -275,8 +290,7 @@ function collectEdits(src, ast) {
 const REGEX_RULES = [
   { re: /\bLPH_CRASH\s*\(\s*\)\s*;?/g, text: '', id: 'lph-crash' },
   { re: /\bLPH_PRECHECK\s*\(\s*\)\s*;?/g, text: '', id: 'lph-precheck' },
-  { re: /while\s+\(?true\)?\s+do\s*(?:(?:error|os\.exit|LPH_CRASH)\s*\([^)]*\)\s*;?\s*)?end/g, text: '', id: 'ks-while-true' },
-  { re: /\b(?:pcall|task\.spawn|spawn|task\.defer)\s*\(\s*function\s*\(\s*\)\s*(?:while\s+true\s+do|error|os\.exit|LPH_CRASH)[^\n]{0,120}\bend\s*\)\s*;?/g, text: '', id: 'ks-pcall-suicide' },
+  { re: /while\s+true\s+do\s+end/g, text: '', id: 'ks-while-true' },
 ];
 
 // ---- public API ---------------------------------------------------------------
@@ -347,6 +361,7 @@ function groupEdits(edits) {
 
 function kindOf(id) {
   if (id.startsWith('lph')) return 'luraph-macro';
+  if (id === 'luraph152-antitamper') return 'luraph-macro';
   if (id === 'ks-crash-func' || id === 'ks-pcall-suicide' || id === 'ks-os-exit') return 'kill-primitive';
   if (id === 'ks-while-true') return 'spin-bomb';
   return 'kill-gate';

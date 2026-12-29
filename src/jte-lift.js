@@ -27,24 +27,14 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 
 function resolveBinary() {
   if (process.env.JTE_BIN && fs.existsSync(process.env.JTE_BIN)) return process.env.JTE_BIN;
-  const names = process.platform === 'win32' ? ['jte.exe', 'jte'] : ['jte', 'jte.exe'];
-  for (const name of names) {
-    const repoBin = path.join(here, '..', 'bin', name);
-    if (fs.existsSync(repoBin)) return repoBin;
-  }
+  const repoBin = path.join(here, '..', 'bin', 'jte');
+  if (fs.existsSync(repoBin)) return repoBin;
   return null;
 }
 
-/**
- * Luau bytecode: RSB1 (Roblox serialized container) or a raw Luau chunk
- * (first byte is the bytecode version 3..14, optionally 0 or 100 per
- * luac-parser-rs's `luau::is_luau`). jte parses both forms.
- */
+/** Luau RSB1 bytecode (Roblox serialized) — jte reads Luau v3-14 deserialization. */
 export function isLuauBytecode(buf) {
-  if (!buf || buf.length < 8) return false;
-  if (buf.subarray(0, 4).toString('latin1') === 'RSB1') return true;
-  const v = buf[0];
-  return v === 0 || (v >= 3 && v <= 14) || v === 100;
+  return Boolean(buf && buf.length > 4 && buf.subarray(0, 4).toString('latin1') === 'RSB1');
 }
 
 /** Standard Lua bytecode (\x1bLua signature). */

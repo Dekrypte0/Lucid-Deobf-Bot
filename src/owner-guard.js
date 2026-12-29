@@ -22,18 +22,14 @@ import {
   ActionRowBuilder, ButtonBuilder, ButtonStyle, ComponentType,
   MessageFlags, ContainerBuilder, TextDisplayBuilder,
 } from 'discord.js';
-import crypto from 'node:crypto';
 import { CONFIG } from './config.js';
 import { logger } from './logger.js';
 import * as db from './db.js';
-import { redactSecrets } from './redact.js';
 
 // ---- L1: identity ------------------------------------------------------------
 
 export function isOwner(userId) {
-  const id = String(userId || '');
-  const owner = String(CONFIG.ownerId || '').trim();
-  return /^\d{17,22}$/.test(owner) && id === owner;
+  return String(userId || '') === String(CONFIG.ownerId);
 }
 
 // ---- L2: PIN -------------------------------------------------------------------
@@ -58,13 +54,9 @@ export function checkPin(userId, provided) {
   if (st?.lockedUntil && st.lockedUntil > now) {
     return { ok: false, locked: true, retryMs: st.lockedUntil - now };
   }
-  if (provided) {
-    const a = Buffer.from(String(provided));
-    const b = Buffer.from(String(pin));
-    if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
-      pinFails.delete(userId);
-      return { ok: true };
-    }
+  if (provided && provided === pin) {
+    pinFails.delete(userId);
+    return { ok: true };
   }
   // Reset the counter only when a previous lockout has fully expired.
   const lockExpired = Boolean(st?.lockedUntil && st.lockedUntil <= now);
@@ -76,10 +68,8 @@ export function checkPin(userId, provided) {
 
 /** Prefix flow: strip the pin token from args when present. Returns the rest. */
 export function stripPinArg(args) {
-  if (!pinRequired() || !args?.length) return args;
-  const a = Buffer.from(String(args[0] || ''));
-  const b = Buffer.from(String(process.env.OWNER_PIN || ''));
-  if (a.length === b.length && crypto.timingSafeEqual(a, b)) return args.slice(1);
+  if (!pinRequired()) return args;
+  if (args?.[0] === process.env.OWNER_PIN) return args.slice(1);
   return args;
 }
 
@@ -126,13 +116,13 @@ export function dangerStatus() {
 export async function audit(client, { userId, username, command, args, allowed, layer, result }) {
   const entry = {
     userId, username, command,
-    args: redactSecrets(String(args || '')).slice(0, 200),
-    allowed, layer, result: redactSecrets(String(result || '')).slice(0, 200),
+    args: String(args || '').slice(0, 200),
+    allowed, layer, result: String(result || '').slice(0, 200),
   };
   if (allowed) logger.info({ cmd: command, user: userId }, 'owner audit: ALLOWED');
   else logger.warn({ cmd: command, user: userId, layer }, 'owner audit: DENIED');
   try { await db.audit(entry); } catch { /* db optional */ }
-  if (!allowed) alertOwner(client, `! **Denied attempt** · \`${command}\` by <@${userId}> (${userId})\nLayer: **${layer}**${result ? `\n${String(result).slice(0, 150)}` : ''}`);
+  if (!allowed) alertOwner(client, `🚨 **Denied attempt** — \`${command}\` by <@${userId}> (${userId})\nLayer: **${layer}**${result ? `\n${String(result).slice(0, 150)}` : ''}`);
 }
 
 /** Fire-and-forget DM to the owner. Never throws. */
@@ -178,7 +168,7 @@ export async function confirmGate(ctx, { title, details }) {
     });
     collector.on('collect', async (i) => {
       if (String(i.user.id) !== String(CONFIG.ownerId)) {
-        await i.reply({ content: '✕ Restricted to the bot owner.', ephemeral: true }).catch(() => {});
+        await i.reply({ content: '❌ Only the bot owner can press this.', ephemeral: true }).catch(() => {});
         return; // does not consume the gate
       }
       const yes = i.customId === confirmId;
@@ -204,28 +194,28 @@ export async function confirmGate(ctx, { title, details }) {
 
 // ---- card builders (imported lazily to avoid a cycle with replies.js) ------------
 
-/** Green/amber status card shown after the gate resolves (no buttons left). */
+/** Green/red status card shown after the gate resolves (no buttons left). */
 function verdictCard(confirmed) {
-  const c = new ContainerBuilder().setAccentColor(confirmed ? 0x10b981 : 0xf59e0b);
+  const c = new ContainerBuilder().setAccentColor(confirmed ? 0x22c55e : 0xf59e0b);
   c.addTextDisplayComponents(
     new TextDisplayBuilder().setContent(confirmed
-      ? '## ✓ Confirmed\n-# Executing action…'
-      : '## ○ Cancelled\n-# No changes made'),
+      ? '## ✅ Confirmed\n-# Running the dangerous action…'
+      : '## 🚫 Cancelled\n-# Nothing was executed'),
   );
   return c;
 }
 
 function confirmCard({ title, details, confirmId, cancelId, timeoutS }) {
-  const c = new ContainerBuilder().setAccentColor(0xf43f5e);
+  const c = new ContainerBuilder().setAccentColor(0xef4444);
   c.addTextDisplayComponents(
-    new TextDisplayBuilder().setContent(`## ◆ ${title}\n-# Owner confirmation required · expires in ${timeoutS}s`),
+    new TextDisplayBuilder().setContent(`## 🔐 ${title}\n-# Owner confirmation required — expires in ${timeoutS}s`),
   );
   if (details) {
     c.addTextDisplayComponents(new TextDisplayBuilder().setContent(String(details).slice(0, 1500)));
   }
   c.addActionRowComponents(
     new ActionRowBuilder().addComponents(
-      new ButtonBuilder().setCustomId(confirmId).setLabel('Confirm').setStyle(ButtonStyle.Danger),
+      new ButtonBuilder().setCustomId(confirmId).setLabel('⚠ Confirm').setStyle(ButtonStyle.Danger),
       new ButtonBuilder().setCustomId(cancelId).setLabel('Cancel').setStyle(ButtonStyle.Secondary),
     ),
   );

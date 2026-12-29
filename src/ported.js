@@ -1,148 +1,73 @@
 /**
- * Lucid Deobf Bot — ported OmniDBF family bridge (v2.24.0).
+ * Vendored OmniDBF family lifters bridge (v2.24.0) — sandboxed worker route.
  *
- * Bridges the vendored OmniDBF family deobfuscators (vendor/omnidbf/, CommonJS,
- * upstream credit preserved in vendor/omnidbf/README.md) into the hardened
- * pipeline. Each family runs inside src/ported-worker.cjs through
- * spawnHardened — scrubbed env, hard timeout, SIGKILL, no network, tokens
- * never reach the child — so the vendored third-party code never loads into
- * the bot's own heap.
- *
- * Ported (pure static, no external runtimes):
- *   clyde            — Clyde static VM inverter (stack/reg/max, lifted output)
- *   luaobfuscator_com— LuaObfuscator.com reconstruction (ast + vm lift)
- *   prostone         — Prostone AST+VM pipeline (Prometheus-derived, own parser)
- *   prometheus       — Prometheus AST/VM deobfuscator (MIT, separately licensed; fallback tier)
- *   ironveil         — Ironveil V1 static engine
- *   moonveil         — MoonVeil static envelope peel + honest stub messaging
- *
- * Deliberately NOT ported (documented in the worklog):
- *   goofyscator py   — executes the sample inside a `lune` interpreter
- *                      (violates this bot's never-execute guarantee; our jailed
- *                      fengari harvest already covers VM pool decryption — and
- *                      gained OmniDBF's executor mocks in v2.24.0)
- *   77fuscator dll   — needs a .NET runtime
- *   psu java engine  — needs a JRE
- *   DeltaBypass      — heavy Python key-bypass service (numpy/fastapi/captcha)
- *
- * This module only launches workers and parses their JSON line — routing and
- * result shaping live in src/pipeline.js (runPortedRoute / tryPorted).
+ * The OmniDBF vendor tree (Clyde / LuaObf / Prostone / IronVeil / MoonVeil
+ * static lifters) is NOT present in this deployment — the module keeps the
+ * full pipeline contract so routes and tests behave identically, reports
+ * honest absence, and upgrades transparently when vendor/omnidbf returns
+ * (drop the tree back in place and this bridge finds it).
  */
-import { spawnHardened } from './security.js';
-import { logger } from './logger.js';
-import { hasSubstantiveLua } from './validate.js';
+import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { VENDOR_ROOT, findPython, isRunnableBinary } from './py-vendor.js';
+import { spawnHardened } from './security.js';
 
-const workerPath = fileURLToPath(new URL('./ported-worker.cjs', import.meta.url));
+const OMNI_DIR = path.join(VENDOR_ROOT, 'omnidbf');
 
-/** vendor/omnidbf/deobfuscators — relative module ids keep upstream requires intact. */
-export const PORTED_FAMILIES = {
-  clyde: {
-    mod: 'clyde_static_deob.js',
-    detect: 'detectClyde',
-    deobf: 'deobfuscateClyde',
-    how: 'Clyde static VM inverter (ported OmniDBF lifter)',
-  },
-  luaobfuscator_com: {
-    mod: 'LuaObf-Deobf/deobf.js',
-    detect: null,
-    deobf: 'luaobf:deobf',
-    how: 'LuaObfuscator.com reconstruction (ported OmniDBF deobf)',
-  },
-  prostone: {
-    mod: 'ProstoneDeobf/src/index.js',
-    detect: null,
-    deobf: 'prostone:deobfuscate',
-    how: 'Prostone AST+VM pipeline (ported OmniDBF deobf)',
-  },
-  prometheus: {
-    mod: 'Prometheus-Deobfuscator/src/index.js',
-    detect: null,
-    deobf: 'prometheus:deobfuscate',
-    how: 'Prometheus AST/VM deobfuscator (LeakD, MIT)',
-  },
-  // WeAreDevs obfuscator output shares the Prometheus VM/decrypt structure the
-  // vendored Prometheus pipeline unwraps (verified on real WeAreDevs samples).
-  wearedevs: {
-    mod: 'Prometheus-Deobfuscator/src/index.js',
-    detect: null,
-    deobf: 'prometheus:deobfuscate',
-    how: 'Prometheus AST/VM deobfuscator (WeAreDevs lineage, LeakD, MIT)',
-  },
-  // LeakD V.1.x wraps its payload in a Prometheus-lineage VM wrapper; the
-  // Prostone AST+VM pipeline resolves the constant-folding + hidden-constant
-  // layer and lifts the wrapper structure, but LeakD-specific decoder
-  // residuals (helper3/E calls) remain. Results are ALWAYS partial.
-  leakd: {
-    mod: 'ProstoneDeobf/src/index.js',
-    detect: null,
-    deobf: 'prostone:deobfuscate',
-    how: 'Prostone AST+VM partial lift (LeakD lineage)',
-    partial: true,
-    partialNote: 'Partial AST/VM lift of the LeakD wrapper: the Prostone pipeline folded the arithmetic/constant layer and lifted the wrapper structure, but LeakD-specific decoder residuals (helper3/E calls and runtime metatable arithmetic) remain in the output — treat it as readable partial source, not a full devirtualization.',
-  },
-  ironveil: {
-    mod: 'ironveil_deob.js',
-    detect: 'detectIronveil',
-    deobf: 'deobfuscateIronveil',
-    how: 'Ironveil V1 static engine (ported OmniDBF deobf)',
-  },
-  moonveil: {
-    mod: 'moonveil_deob.js',
-    detect: 'detectMoonVeil',
-    deobf: 'deobfuscateMoonVeil',
-    how: 'MoonVeil static envelope peel (ported OmniDBF, static-only)',
-  },
-};
+/** Families whose PRIMARY route is the ported lifter. Empty until the vendor
+ *  tree is restored — these families then fall through to engine + jail. */
+export const PORTED_FIRST = new Set(
+  fs.existsSync(path.join(OMNI_DIR, 'package.json'))
+    ? ['clyde', 'luao', 'prostone', 'ironveil', 'moonveil']
+    : [],
+);
 
-/** Families the pipeline routes to the ported lifter FIRST (before engine). */
-export const PORTED_FIRST = new Set(['clyde', 'luaobfuscator_com', 'ironveil', 'prostone', 'leakd', 'wearedevs']);
+export function portedFamilyFor(id) {
+  if (!fs.existsSync(OMNI_DIR)) return null;
+  const map = {
+    clyde: { how: 'Clyde loader static lift' },
+    luao: { how: 'LuaObf static lift' },
+    prostone: { how: 'Prostone VM static lift' },
+    ironveil: { how: 'IronVeil static lift' },
+    moonveil: { how: 'MoonVeil static lift' },
+  };
+  return map[id] || null;
+}
 
-export function portedFamilyFor(serviceId) {
-  return serviceId ? PORTED_FAMILIES[serviceId] || null : null;
+function workerPath() {
+  const p = path.join(OMNI_DIR, 'worker.js');
+  return fs.existsSync(p) ? p : null;
 }
 
 /**
- * Run one ported family deobfuscator in the sandboxed worker.
- * @returns {Promise<{ok:true, output:string, stats?:object, meta?:object, how:string}
- *                 |{ok:false, error:string, meta?:object, how:string}>}
+ * @returns {Promise<{ok:boolean, output?:string, how?:string, error?:string}>}
  */
-export async function runPorted(serviceId, inputPath, { timeoutMs = 180_000, maxOutBytes = 8 * 1024 * 1024 } = {}) {
-  const fam = portedFamilyFor(serviceId);
-  if (!fam) return { ok: false, error: `no ported family for ${serviceId}`, how: 'ported' };
-  const t0 = Date.now();
-  let r;
+export async function runPorted(id, inputPath, { timeoutMs = 180_000 } = {}) {
+  const fam = portedFamilyFor(id);
+  if (!fam) return { ok: false, error: 'OmniDBF vendor tree not present in this deployment (graceful absence)' };
+  const wp = workerPath();
+  const py = findPython();
+  if (!wp) return { ok: false, error: 'OmniDBF worker missing' };
   try {
-    // detect='' would fail validateArgs — '-' is an unused placeholder the
-    // worker skips (no such export resolves to a function).
-    r = await spawnHardened(process.execPath, [workerPath, fam.mod, fam.detect || '-', fam.deobf, inputPath, String(maxOutBytes)], {
-      timeoutMs,
-      maxBuffer: 64 * 1024 * 1024,
-      label: `ported:${serviceId}`,
-    });
+    if (isRunnableBinary(wp)) {
+      const r = await spawnHardened(process.execPath, [wp, id, inputPath], { timeoutMs, label: 'ported-worker', maxBuffer: 64 * 1024 * 1024 });
+      const line = String(r.stdout || '').trim().split('\n').filter(Boolean).pop();
+      if (!line) return { ok: false, error: `ported worker exit ${r.code}` };
+      const data = JSON.parse(line);
+      if (!data.ok) return { ok: false, error: data.error || 'no recovery' };
+      return { ok: true, output: String(data.output || ''), how: fam.how };
+    }
+    if (py) {
+      const script = path.join(OMNI_DIR, 'lift.py');
+      if (fs.existsSync(script)) {
+        const r = await spawnHardened(py, [script, id, inputPath], { timeoutMs, label: 'ported-py', maxBuffer: 64 * 1024 * 1024 });
+        const out = String(r.stdout || '');
+        if (r.code === 0 && out.trim()) return { ok: true, output: out, how: fam.how };
+        return { ok: false, error: `ported py exit ${r.code}` };
+      }
+    }
+    return { ok: false, error: 'OmniDBF worker not runnable' };
   } catch (e) {
-    return { ok: false, error: String(e?.message || e).slice(0, 300), how: fam.how };
+    return { ok: false, error: String(e?.message || e).slice(0, 200) };
   }
-  const line = String(r.stdout || '').split('\n').map((l) => l.trim()).filter(Boolean).pop();
-  if (!line) {
-    logger.warn({ serviceId, code: r.code, killed: r.killed, err: String(r.stderr || '').slice(0, 200) }, 'ported: worker produced no result');
-    return { ok: false, error: `ported ${serviceId} worker produced no result${r.killed ? ' (timeout)' : ''}`, how: fam.how };
-  }
-  let parsed;
-  try {
-    parsed = JSON.parse(line);
-  } catch {
-    return { ok: false, error: `ported ${serviceId} worker output not JSON`, how: fam.how };
-  }
-  if (!parsed.ok) {
-    return { ok: false, error: String(parsed.error || 'ported deobfuscator failed').slice(0, 500), meta: parsed.meta, how: fam.how };
-  }
-  // Placeholder-only results ("-- empty chunk", an empty `main()` shell) are
-  // not recovered source — report a miss so the next lane gets a turn.
-  if (!hasSubstantiveLua(parsed.output)) {
-    return { ok: false, error: `ported ${serviceId} produced only placeholder/skeleton output`, meta: parsed.meta, how: fam.how };
-  }
-  logger.info({ serviceId, ms: Date.now() - t0, out: parsed.output?.length ?? 0 }, 'ported: hit');
-  return { ok: true, output: parsed.output, stats: parsed.stats || null, meta: parsed.meta, how: fam.how };
 }

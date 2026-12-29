@@ -1,55 +1,68 @@
 /**
- * Centurion v6 static AST extractor bridge (`vendor/centurion/`).
- * Uses python3 + vendor/luraph-v15/bin/luau-ast (`CENT_LUAU_AST`).
+ * Centurion adapter (v2.40.0) — REAL engine, vendored from the MEGA
+ * lua-deobfuscator-bot archive.
+ *
+ * vendor/mega/src/centurion*.js is the archive's Centurion 26.2 VM unpacker:
+ * banner-gated → bootstrap interpreter (bounded op/alloc/time) → prototype
+ * tree / sparse instruction columns / constant descriptors / captured buffers
+ * VM-IR dump. Verified on the archive's byte-exact 26.2 sample (sha256
+ * 558aff1a…) — 39 prototypes / 6,966 instruction slots in ~10 s, matching the
+ * archive docs (docs/mega-archive/CENTURION.md).
+ *
+ * Honesty contract (kept from the archive, non-negotiable): the engine is a
+ * PARTIAL VM-IR unpack — it never claims recovered source. When the
+ * SHA-gated refined-candidate assets (archive out/centurion/) are absent,
+ * there is no verified source candidate, so this adapter reports ok:false
+ * with the real unpack stats and the pipeline falls through to the standard
+ * tiers (no-walls guarantee). Fabricating "source" from the IR would be a
+ * lie; we don't.
  */
 import fs from 'node:fs';
-import fsp from 'node:fs/promises';
-import os from 'node:os';
 import path from 'node:path';
-import { VENDOR_ROOT, LUAU_BIN_DIR, findPython, hasRunnableLuauPair } from './py-vendor.js';
-import { spawnHardened } from './security.js';
-import { verifyCode } from './validate.js';
+import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
 
-const CLI = path.join(VENDOR_ROOT, 'centurion', 'centurion.py');
+// vendor/mega carries its own package.json ("type": "commonjs") — the
+// archive modules are CommonJS while the repo is ESM.
+const requireCjs = createRequire(import.meta.url);
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const MEGA_ENTRY = path.join(HERE, '..', 'vendor', 'mega', 'src', 'centurion.js');
 
-export function hasCenturion() {
-  return Boolean(findPython() && hasRunnableLuauPair() && fs.existsSync(CLI));
+let cached = null;
+function engine() {
+  if (!cached) cached = requireCjs(MEGA_ENTRY); // { run, detect, ROUTE }
+  return cached;
 }
 
-export async function deobfuscateCenturion(source, { filename = 'input.lua', timeoutMs = 90_000 } = {}) {
-  const py = findPython();
-  if (!py || !hasRunnableLuauPair() || !fs.existsSync(CLI)) return null;
-  const src = String(source || '');
-  if (!src.trim()) return null;
+export function hasCenturion() {
+  return fs.existsSync(MEGA_ENTRY);
+}
 
-  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'bx-cent-'));
-  const inFile = path.join(dir, 'input.lua');
-  const outDir = path.join(dir, 'out');
+/**
+ * @returns {Promise<{ok:boolean, code?:string, how?:string, error?:string, verification?:object}>}
+ */
+export async function deobfuscateCenturion(source, { filename = 'input.lua', timeoutMs = 90_000 } = {}) {
+  if (!hasCenturion()) return null;
   try {
-    await fsp.writeFile(inFile, src, { encoding: 'utf8', mode: 0o600 });
-    const r = await spawnHardened(py, [CLI, 'deobfuscate', inFile, '--out-dir', outDir], {
-      cwd: path.join(VENDOR_ROOT, 'centurion'),
-      env: { CENT_LUAU_AST: path.join(LUAU_BIN_DIR, 'luau-ast') },
-      timeoutMs,
-      label: 'centurion',
-      maxBuffer: 8 * 1024 * 1024,
-    });
-    if (r.code !== 0) return null;
-    const meta = JSON.parse(String(r.stdout || '{}'));
-    const outPath = (meta.files || []).find((f) => f && fs.existsSync(f) && !f.endsWith('.json'));
-    if (!outPath) return null;
-    let code = await fsp.readFile(outPath, 'utf8');
-    code = code.replace(/^--\s*deobf by daily deobf\s*\r?\n/i, '').trimStart();
-    if (!code || code === src.trimStart()) return null;
+    const bytes = Buffer.isBuffer(source) ? source : Buffer.from(String(source ?? ''), 'utf8');
+    const pre = engine().detect(bytes);
+    if (!pre) return { ok: false, error: 'no Centurion banner (engine is banner-gated)' };
+    if (!pre.supported) return { ok: false, error: `Centurion ${pre.version} unsupported — engine unpacks recognized 26.2 bootstrap layouts only` };
+    const r = await engine().run(bytes, { timeoutMs: Math.min(Math.max(timeoutMs, 100), 120_000) });
+    if (!r.ok) return { ok: false, error: String(r.error || 'centurion unpack failed').slice(0, 200) };
+    // Real unpack happened — but no verified source candidate exists without
+    // the archive's SHA-gated refinement assets. Report honestly.
+    const stats = r.stats || {};
+    const kb = Math.round((r.output?.length || 0) / 1024);
     return {
-      ok: true,
-      code,
-      verification: verifyCode(code, { lang: 'lua', filename }),
-      how: `Centurion ${meta.fingerprint?.route || 'v6'} AST extraction (${meta.factories || 0} factories)`,
+      ok: false,
+      error: `Centurion ${r.detected} VM-IR unpack complete: ${stats.prototypes ?? '?'} prototypes, `
+        + `${stats.instructionSlots ?? '?'} instruction slots, ${(r.output?.length || 0) > 0 ? `${kb} KB IR` : 'no IR'} — `
+        + 'structured source candidate not available (sourceRecovered:false, equivalenceVerified:false)',
+      how: 'Centurion 26.2 VM-IR unpack (vendored MEGA engine)',
+      verification: { status: 'partial-vm-ir', sourceRecovered: false, equivalenceVerified: false },
     };
-  } catch {
-    return null;
-  } finally {
-    await fsp.rm(dir, { recursive: true, force: true }).catch(() => {});
+  } catch (e) {
+    return { ok: false, error: String(e?.message || e).slice(0, 200) };
   }
 }

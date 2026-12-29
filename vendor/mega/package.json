@@ -1,0 +1,8 @@
+{
+  "name": "mega-archive-engines",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Vendored engines mined from the MEGA lua-deobfuscator-bot archive (Centurion 26.2 VM unpacker + shared SnowVeil static core). CommonJS scope.",
+  "type": "commonjs",
+  "license": "MIT"
+}

@@ -1,21 +1,20 @@
 {
   "name": "bypassx-deobf-bot",
-  "version": "2.29.3",
-  "description": "Lucid Deobf — the best Discord deobfuscation bot. AntiTamper V2 engine (111-vector catalog, static neutralizer, executor-identity escalation, 101-probe behavioral sanity gate). Multi-layer peel loop (stacked obfuscators peeled layer by layer) + readability engine (escape decode, literal folding, machine-name rename, readability score). Luraph v11→v15.1 + v14.x runtime-state devirtualization (the build's own VM dumped: deserialized program + decoded payload + loadstring chunk) (per-build key capture + load()-chunk source recovery + vendored CFG+SSA devirtualizer + behaviour-trace source recovery + 25-tool owner dashboard), MoonSec v1/v2/v3 (escrow dispatcher runs in the jailed VM with production-shaped Roblox env), IronBrew 1/2/3, Prometheus (deep static pass: rotation + custom-alphabet decoder undone behaviorally, strings inlined at call sites), Hercules, obfuscator.io, pyArmor, UPX, MoonVeil, 77fuscator, Xhider, GoofyScator, Ironveil and more, plus seven vendored upstream deobfuscator engines (MoonSec V2, Prometheus, Ironveil V1, 6-Pack, 77fuscator, PSU, MoonVeil 1.4.5) wired through a hardened child bridge. Auto-detect with confidence %, pure-code Pastefy delivery, prefix + slash commands. No walls: every run produces output — full source via load()-capture, vendored lift, or trace recovery; decrypted multi-proto disassembly + const pool + static peel otherwise.",
+  "version": "2.43.0",
+  "description": "v2.43.0: vendored Aero offline lanes (Luraph-Logger V2 full devirt + labelled fast trace backup, Luraph v15.1 compat engine accepted only on rubric gate-1 complete lifts with substantive code, Fulcrum Python static fallback), compressed Windows runtimes prepared from vendor/aero/_rt/*.xz (lazy + postinstall), Voltfuscator and LuaQ/Luwave detection, offline guards, and test/aero-lanes.js (battery 39 suites). v2.42.0: the vendored Luraph v15.2 full pipeline (\"wadaw\": unpack + fingerprint + instrumented payload-VM trace through the envlog Luau host + IR/control-flow recovery + source emission, validated by print/return re-execution) as the dedicated v15.2 route with NO static peel, a fully static Linux luau-envlog host binary, a shipped portable CPython (vendor/python) so python-less hosts run the pipeline, the 15.2 Path2D antitamper reconstruction adopted (catalog vector + neutralizer gate stubs + jail Path2D/UDim2/Vector2/typeof/task surface), and battery suite 38. Lucid Deobf — the best Discord deobfuscation bot. v2.40.0: MEGA-archive harvest (real Luraph ground-truth pairs 14.8/14.9/15.1-checksum/15.2 wired into the lord engine; vendored Centurion 26.2 VM-IR unpacker + Fulcrum static engine under vendor/mega; new detection families Centurion/Fulcrum/SnowVeil/Obscura/Pipiskafuscator verified on real archive samples; 22 reference docs). Predecessor v2.39.0: the user-directed Luraph engine (vendored Nexus Luraph 14.x–15.2 deobfuscator: fake Roblox environment + real Luau VM capture + static lift, primary Luraph route covering v14.1–v15.2) + native Lua 5.3/5.4/LuaJIT runtimes (64-bit jail + dual-grammar deep verify) + native Luau grammar gate (luau-ast) + rebuilt infrastructure (evidence store, self-guard, Discord egress bypass, picker sessions, notable classifier, .get, ONYX recovery store, bytecode disassembly). Engine layer v0.14.0 (full-CLI orchestration: lua detect/decompile with build-keyed opcode maps, chain auto:10 orchestrator, metadata-pack-4 decryption keys, prioritized parallel family sweep, envelope→payload extraction) + fixed-point AST optimizer + static 45-bit-class LCG cryptanalyst + while-true RPO deflattener + AntiTamper V6 engine (DTC-corpus surface: float32/FTZ datatype fidelity verified bit-exact against the LeakD 50k-DTC executor ground truth, real-type Enum model, int32/int16 wrap semantics, DTC runner recognition + evidence) + AntiTamper V5 engine (156-vector corpus-expanded catalog, static neutralizer, 12-identity executor escalation, 357-probe behavioral sanity gate, bot self-guard with dual-hash SELFHASH/HEARTBEAT/MARKERGATE, jail admission gate, dual-grammar deep output verification). Multi-layer peel loop (stacked obfuscators peeled layer by layer) + readability engine (escape decode, literal folding, machine-name rename, readability score). Luraph v11→v15.1 + v14.x runtime-state devirtualization (the build's own VM dumped: deserialized program + decoded payload + loadstring chunk) (per-build key capture + load()-chunk source recovery + vendored CFG+SSA devirtualizer + behaviour-trace source recovery + 25-tool owner dashboard), MoonSec v1/v2/v3 (escrow dispatcher runs in the jailed VM with production-shaped Roblox env), IronBrew 1/2/3, Prometheus (deep static pass: rotation + custom-alphabet decoder undone behaviorally, strings inlined at call sites), Hercules, obfuscator.io, pyArmor, UPX, MoonVeil, 77fuscator, Xhider, GoofyScator, Ironveil and more. Auto-detect with confidence %, pure-code Pastefy delivery, prefix + slash commands. No walls: every run produces output — full source via load()-capture, vendored lift, or trace recovery; decrypted multi-proto disassembly + const pool + static peel otherwise.",
   "main": "src/index.js",
   "type": "module",
   "engines": {
-    "node": "22.x"
+    "node": ">=22"
   },
   "scripts": {
-    "start": "node bin/prepare-engine.js && node bin/prepare-external-engines.js && node src/index.js",
+    "start": "node bin/prepare-engine.js && node src/index.js",
     "bot": "node src/index.js",
     "prepare-engine": "node bin/prepare-engine.js",
-    "prepare-external": "node bin/prepare-external-engines.js",
     "deploy": "node deploy-commands.js",
     "test": "node test/all.js",
     "test:sample": "node test/run.js",
-    "postinstall": "node scripts/patch-fengari-luau.mjs"
+    "postinstall": "node scripts/patch-fengari-luau.mjs && node scripts/fix-host-typescript.mjs && node scripts/build-native.mjs"
   },
   "keywords": [
     "deobfuscator",
@@ -36,6 +35,7 @@
     "fengari": "^0.1.5",
     "luaparse": "^0.3.1",
     "pg": "^8.23.1",
+    "typescript": "^5.5.4",
     "webcrack": "^2.16.0"
   },
   "devDependencies": {

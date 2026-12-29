@@ -98,8 +98,6 @@ export function executorLua(id) {
 -- functions anti-tamper actually calls. Production-shape keys (NILPROBE) are
 -- overridden by real assignments — rawset bypasses the polyglot __index.
 do
-  local __bx_was_mute = rawget(_G, '_BX_MUTE')
-  rawset(_G, '_BX_MUTE', true)
   local __bx_cc = setmetatable({}, { __mode = 'k' })   -- newcclosure registry
   local __bx_nc = nil                                  -- last namecall method
   local __bx_fs = {}                                   -- in-memory filesystem
@@ -113,9 +111,8 @@ do
   getexecutorname = function()
     return '${name}', '${version}'
   end
-  local __bx_thread_id = ${ident}
-  getthreadidentity = function() return __bx_thread_id end
-  setthreadidentity = function(n) if type(n) == 'number' then __bx_thread_id = n end end
+  getthreadidentity = function() return ${ident} end
+  setthreadidentity = function() end
   checkcaller = function() return true end
 
   -- env tables (distinct, like real executors) --------------------------------
@@ -130,36 +127,24 @@ do
   getreg = getregistry
 
   -- references ----------------------------------------------------------------
-  local __bx_clone_ref = setmetatable({}, { __mode = 'k' })
   cloneref = function(ref)
     if type(ref) ~= 'table' and type(ref) ~= 'userdata' then return ref end
-    local real = __bx_clone_ref[ref] or ref
     local proxy = setmetatable({}, {
-      __index = function(_, k) local v = real[k] return v end,
-      __newindex = function(_, k, v) real[k] = v end,
-      __call = function(_, ...) return real(...) end,
-      __tostring = function() return tostring(real) end,
+      __index = function(_, k) local v = ref[k] return v end,
+      __newindex = function(_, k, v) ref[k] = v end,
+      __call = function(_, ...) return ref(...) end,
+      __tostring = function() return tostring(ref) end,
       __eq = function() return false end,
       __metatable = 'The game',
     })
-    __bx_clone_ref[proxy] = real
     return proxy
   end
   compareinstances = function(a, b) return a == b end
   gethui = function() return Instance.new('Folder') end
-  local __bx_hidden = setmetatable({}, { __mode = 'k' })
   gethiddenproperty = function(obj, prop)
-    local t = __bx_hidden[obj]
-    if t and t[prop] ~= nil then return t[prop], true end
     return rawget(obj, prop), true
   end
-  sethiddenproperty = function(obj, prop, val)
-    if type(obj) ~= 'table' and type(obj) ~= 'userdata' then return false end
-    local t = __bx_hidden[obj]
-    if not t then t = {}; __bx_hidden[obj] = t end
-    t[prop] = val
-    return true
-  end
+  sethiddenproperty = function() return false end
 
   -- closure classification (weak-registry: no proxies, type() stays honest) ---
   iscclosure = function(f)
@@ -169,7 +154,6 @@ do
     if ok and info and info.what == 'C' then return true end
     return false
   end
-  is_c_closure = iscclosure
   checkclosure = iscclosure
   islclosure = function(f)
     if type(f) ~= 'function' then return false end
@@ -182,9 +166,6 @@ do
   is_l_closure = islclosure
   isexecutorclosure = function(f) return type(f) == 'function' end
   is_executor_closure = isexecutorclosure
-  isourclosure = isexecutorclosure
-  is_our_closure = isexecutorclosure
-  newlclosure = function(f) return function(...) return f(...) end end
   newcclosure = function(f)
     if type(f) ~= 'function' then error("bad argument #1 to 'newcclosure' (function expected)", 2) end
     -- real executors return a DISTINCT C-wrapped closure: iscclosure(wrapped)
@@ -201,12 +182,10 @@ do
   end
 
   -- hooks (globals + metamethod fields — the two shapes antitamper uses) ------
-  local __HOOKED_FUNCS = setmetatable({}, { __mode = 'k' })
   hookfunction = function(target, hook)
     if type(target) ~= 'function' or type(hook) ~= 'function' then
       error("bad argument (function expected)", 2)
     end
-    __HOOKED_FUNCS[target] = hook
     -- global function swap: find the global bound to this exact function
     for k, v in next, _G do
       if v == target then
@@ -218,28 +197,13 @@ do
     return target
   end
   replaceclosure = hookfunction
-  isfunctionhooked = function(fn)
-    return __HOOKED_FUNCS[fn] ~= nil
-  end
-  restorefunction = function(fn)
-    local h = __HOOKED_FUNCS[fn]
-    if not h then return end
-    __HOOKED_FUNCS[fn] = nil
-    for k, v in next, _G do
-      if v == h then _G[k] = fn end
-    end
-  end
   getrawmetatable = function(obj) return debug.getmetatable(obj) end
-  setrawmetatable = function(obj, mt) return debug.setmetatable(obj, mt) end
   setreadonly = function() return true end
-  makereadonly = function(obj) return setreadonly(obj, true) end
-  make_readonly = makereadonly
   isreadonly = function(obj)
     if type(obj) ~= 'table' then return false end
     local mt = debug.getmetatable(obj)
     return type(mt) == 'table' and mt.__metatable ~= nil
   end
-  iswritable = function(obj) return not isreadonly(obj) end
   hookmetamethod = function(obj, metamethod, hook)
     if type(obj) ~= 'table' then error("bad argument #1 to 'hookmetamethod' (table expected)", 2) end
     local mt = debug.getmetatable(obj)
@@ -249,13 +213,6 @@ do
     return old
   end
   getnamecallmethod = function() return __bx_nc end
-  setnamecallmethod = function(m) __bx_nc = tostring(m or '') end
-  set_namecall_method = setnamecallmethod
-  getnilinstances = function() return {} end
-  get_nil_instances = getnilinstances
-  getscripts = function() return { script } end
-  get_scripts = getscripts
-  getrunningscripts = function() return { script } end
 
   -- script identity ------------------------------------------------------------
   getsenv = function(s)
@@ -263,12 +220,10 @@ do
   end
   getcallingscript = function() return script end
   getscriptbytecode = function()
-    return '\\x4C\\x75\\x61\\x75\\x05\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x01\\x00\\x00\\x00'
+    return '\\x4C\\x75\\x61\\x75\\x01\\x00\\x00\\x00\\x42\\x59\\x50\\x41\\x53\\x53\\x58\\x02'
   end
   getscriptclosure = function(s) return function() end end
   getloadedmodules = function() return { script } end
-  getmodules = getloadedmodules
-  get_modules = getloadedmodules
   getconnections = function() return {} end
   firesignal = function() end
 
@@ -296,12 +251,9 @@ do
   end
 
   -- filesystem (in-memory; executor workspace semantics) ------------------------
-  local __bx_dirs = {}
   writefile = function(p, c)
     if type(p) ~= 'string' then error("bad argument #1 to 'writefile' (string expected)", 2) end
-    local s = tostring(c or '')
-    __bx_fs[p] = s
-    if #s >= 16 and _BX_LOG and #_BX_LOG < 200 then _BX_LOG[#_BX_LOG + 1] = 'writefile:' .. p .. ':' .. s:sub(1, 200) end
+    __bx_fs[p] = tostring(c or '')
   end
   appendfile = function(p, c)
     if type(p) ~= 'string' then error("bad argument #1 to 'appendfile' (string expected)", 2) end
@@ -314,36 +266,17 @@ do
   end
   isfile = function(p) return type(p) == 'string' and __bx_fs[p] ~= nil end
   delfile = function(p) __bx_fs[p] = nil end
-  deletefile = delfile
-  isfolder = function(p) return type(p) == 'string' and __bx_dirs[p] == true end
-  makefolder = function(p) if type(p) == 'string' then __bx_dirs[p] = true end end
-  delfolder = function(p)
-    if type(p) ~= 'string' then return end
-    __bx_dirs[p] = nil
-    local pref = p .. '/'
-    for k in pairs(__bx_fs) do if k:sub(1, #pref) == pref then __bx_fs[k] = nil end end
-  end
-  listfiles = function(dir)
-    local out = {}
-    local pref = type(dir) == 'string' and dir ~= '' and (dir:gsub('/+$', '') .. '/') or ''
-    for k in pairs(__bx_fs) do
-      if pref == '' or k:sub(1, #pref) == pref then out[#out + 1] = k end
-    end
-    return out
-  end
-  listdir = listfiles
+  isfolder = function() return false end
+  makefolder = function() end
+  delfolder = function() end
+  listdir = function() return {} end
   israwfile = isfile
 
   -- misc executor surface ---------------------------------------------------------
-  isrbxactive = function() return true end
   setclipboard = function() end
   toclipboard = setclipboard
   setfpscap = function() end
-  queue_on_teleport = function(c)
-    local s = tostring(c or '')
-    __bx_queue[#__bx_queue + 1] = s
-    if #s >= 8 and _BX_LOG and #_BX_LOG < 200 then _BX_LOG[#_BX_LOG + 1] = 'queue_on_teleport:' .. s:sub(1, 300) end
-  end
+  queue_on_teleport = function(c) __bx_queue[#__bx_queue + 1] = tostring(c or '') end
   fireclickdetector = function() end
   firetouchinterest = function() end
   fireproximityprompt = function() end
@@ -355,57 +288,6 @@ do
   rconsoleclear = function() end
   rconsolename = function() end
   printconsole = function() end
-  loginfo = function() end
-  logdebug = function() end
-  debugprint = function() end
-  printdebug = function() end
-
-  -- pure-Lua base64 / crypt surface (shared across Lua 5.3 & Fengari) -----------
-  local __b64a = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
-  local __b64d = {}
-  for i = 1, #__b64a do __b64d[string.sub(__b64a, i, i)] = i - 1 end
-  base64_encode = function(data)
-    data = tostring(data or '')
-    local out = {}
-    for i = 1, #data, 3 do
-      local b1, b2, b3 = string.byte(data, i, i + 2)
-      local n = b1 * 65536 + (b2 or 0) * 256 + (b3 or 0)
-      local c1 = math.floor(n / 262144) % 64 + 1
-      local c2 = math.floor(n / 4096) % 64 + 1
-      local c3 = math.floor(n / 64) % 64 + 1
-      local c4 = n % 64 + 1
-      out[#out + 1] = string.sub(__b64a, c1, c1)
-      out[#out + 1] = string.sub(__b64a, c2, c2)
-      out[#out + 1] = b2 and string.sub(__b64a, c3, c3) or '='
-      out[#out + 1] = b3 and string.sub(__b64a, c4, c4) or '='
-    end
-    return table.concat(out)
-  end
-  base64_decode = function(data)
-    data = tostring(data or ''):gsub('[^A-Za-z0-9+/=]', '')
-    local out, acc, bits = {}, 0, 0
-    for i = 1, #data do
-      local v = __b64d[string.sub(data, i, i)]
-      if v ~= nil then
-        acc = acc * 64 + v
-        bits = bits + 6
-        if bits >= 8 then
-          bits = bits - 8
-          local p = 2 ^ bits
-          out[#out + 1] = string.char(math.floor(acc / p) % 256)
-          acc = acc % p
-        end
-      end
-    end
-    return table.concat(out)
-  end
-  base64encode = base64_encode
-  base64decode = base64_decode
-  crypt = {
-    base64encode = base64_encode,
-    base64decode = base64_decode,
-    base64 = { encode = base64_encode, decode = base64_decode },
-  }
 
   -- http (failure-shaped; nothing leaves the jail) ---------------------------------
   local __bx_httpresp = { Success = false, StatusCode = 0, Headers = {}, Body = '', FinalUrl = '' }
@@ -424,7 +306,6 @@ do
       })
     end,
   }
-  rawset(_G, '_BX_MUTE', __bx_was_mute)
 end
 `;
 }

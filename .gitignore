@@ -1,11 +1,34 @@
-scripts/
-var/
-__pycache__/
 node_modules/
+var/
 .env
 .env.*
 !.env.example
-bin/jte
-bin/jte.exe
+*.log
 # Drop-in third-party binaries (Unluau.CLI etc.) — see deobfuscators/unluau/README.md
 deobfuscators/unluau/dist/
+bin/luau
+bin/luau-ast
+bin/*.exe
+vendor/luraph-lord/bin/luau
+vendor/luraph-lord/bin/luau-ast
+vendor/runtimes/lua5.3/lua
+vendor/runtimes/lua5.3/luac
+vendor/runtimes/lua5.4/lua
+vendor/runtimes/lua5.4/luac
+vendor/runtimes/luajit/luajit
+vendor/runtimes/.deep-verify-*
+vendor/runtimes/.luau-verify-*
+vendor/runtimes/.jail-test-*
+vendor/runtimes/.disasm-*
+vendor/runtimes/.bc-src-*
+__pycache__/
+*.pyc
+WorklogBot.md
+bin/luau-envlog
+luac.out
+# Local runtime placements prepared by scripts/prepare-aero-runtime.mjs
+# (decompressed from vendor/aero/_rt/*.xz on Windows, linked on POSIX).
+vendor/bin/
+vendor/**/*.exe
+# Luraph-Logger V2 first-run engine extraction cache (vendor/aero/lphx.py)
+.lphxcache/

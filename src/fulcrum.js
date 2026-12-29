@@ -1,63 +1,77 @@
 /**
- * Fulcrum (polsec.net) static deobfuscator bridge (`vendor/fulcrum/`).
- * Pure Python 3 (zero third-party dependencies): removes CFF, decrypts LCG strings
- * in sandboxed minilua, lifts to SSA, and structures control flow.
+ * Fulcrum adapter (v2.40.0) — REAL engine, vendored from the MEGA
+ * lua-deobfuscator-bot archive.
+ *
+ * vendor/mega/src/fulcrum*.js is the archive's Fulcrum static engine:
+ * banner-gated → Luau AST (vendored luau-ast) → SSA normalize → payload
+ * envelope peel → bounded static evaluation (scalar folding, constant
+ * branches, bounded init loops, dispatcher recovery) → CFG structuring →
+ * beautified Luau candidate. Verified live: folds `local a = 2 + 3` into `5`
+ * inside the envelope, keeps honest "PARTIAL … whole-program equivalence is
+ * unverified" headers, and never labels a candidate as recovered source.
+ *
+ * The archive's dynamic (envlog runtime) and decode tasks need the archive's
+ * simulated-Roblox runtime — not vendored. This adapter routes the static
+ * task only; the pipeline falls through to the standard tiers otherwise.
+ *
+ * v2.43.0: when the MEGA engine misses (or is absent), a banner-gated
+ * fallback drives the vendored Aero Fulcrum Python engine
+ * (vendor/aero/fulcrum/fulcrum_cli.py) — pure-Python SSA + bounded constant
+ * evaluation + CFG structuring, delivered as an honest PARTIAL candidate.
  */
 import fs from 'node:fs';
-import fsp from 'node:fs/promises';
-import os from 'node:os';
 import path from 'node:path';
-import { VENDOR_ROOT, findPython } from './py-vendor.js';
-import { spawnHardened } from './security.js';
-import { verifyCode } from './validate.js';
+import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
+import { hasAeroFulcrum, deobfuscateAeroFulcrum } from './aero-lanes.js';
 
-const CLI = path.join(VENDOR_ROOT, 'fulcrum', 'fulcrum_deobf.py');
+const requireCjs = createRequire(import.meta.url);
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const MEGA_ENTRY = path.join(HERE, '..', 'vendor', 'mega', 'src', 'fulcrum.js');
+const BANNER_RE = /^\s*--[^\r\n]*\bobfuscated by Fulcrum\b/im;
 
-export function hasFulcrum() {
-  return Boolean(findPython() && fs.existsSync(CLI));
+let cached = null;
+function engine() {
+  if (!cached) cached = requireCjs(MEGA_ENTRY); // { detect, runStatic, STATIC_ROUTE }
+  return cached;
 }
 
-export async function deobfuscateFulcrum(source, { filename = 'input.lua', timeoutMs = 90_000 } = {}) {
-  const py = findPython();
-  if (!py || !fs.existsSync(CLI)) return null;
-  const src = String(source || '');
-  if (!src.trim()) return null;
+export function hasFulcrum() {
+  return fs.existsSync(MEGA_ENTRY) || hasAeroFulcrum();
+}
 
-  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'bx-fulcrum-'));
-  const inFile = path.join(dir, 'input.lua');
-  const outDir = path.join(dir, 'out');
-  try {
-    await fsp.writeFile(inFile, src, { encoding: 'utf8', mode: 0o600 });
-    const r = await spawnHardened(py, [CLI, inFile, '-o', outDir], {
-      cwd: path.join(VENDOR_ROOT, 'fulcrum'),
-      timeoutMs,
-      label: 'fulcrum',
-      maxBuffer: 8 * 1024 * 1024,
-      extraEnv: { PYTHONDONTWRITEBYTECODE: '1' },
-    });
-    const recPath = path.join(outDir, 'recovered.lua');
-    if (!fs.existsSync(recPath)) return null;
-    const rawOut = await fsp.readFile(recPath, 'utf8');
-    if (!rawOut.trim()) return null;
-    // Strip Fulcrum's banner header so finalize() emits only the clean Lucid header.
-    const code = rawOut
-      .replace(/^--\s*Recovered from a Fulcrum[\s\S]*?-- See REPORT\.md[^\n]*\r?\n\s*/i, '')
-      .trimStart();
-    if (!code || code === src.trimStart()) return null;
-    const reportPath = path.join(outDir, 'REPORT.md');
-    const rawSummary = (String(r.stdout || '').trim().split('\n').pop() || '').trim();
-    const summaryLine = rawSummary.replace(/\s*->\s*\S+\s*$/, '').trim();
-    const verification = verifyCode(code, { lang: 'lua', filename });
-    return {
-      ok: true,
-      code,
-      verification,
-      how: summaryLine || 'Fulcrum static CFF + SSA deobfuscation',
-      hasReport: fs.existsSync(reportPath),
-    };
-  } catch {
-    return null;
-  } finally {
-    await fsp.rm(dir, { recursive: true, force: true }).catch(() => {});
+/**
+ * @returns {Promise<{ok:boolean, code?:string, how?:string, error?:string, verification?:object}>}
+ */
+export async function deobfuscateFulcrum(source, { filename = 'input.lua', timeoutMs = 90_000 } = {}) {
+  const text = Buffer.isBuffer(source) ? source.toString('utf8') : String(source ?? '');
+  if (!BANNER_RE.test(text.slice(0, 4096))) {
+    return { ok: false, error: 'no Fulcrum banner (engine is banner-gated)' };
   }
+  let megaError = null;
+  if (fs.existsSync(MEGA_ENTRY)) {
+    try {
+      const bytes = Buffer.isBuffer(source) ? source : Buffer.from(text, 'utf8');
+      if (engine().detect(bytes)) {
+        const r = await engine().runStatic(bytes, { timeoutMs: Math.min(Math.max(timeoutMs, 100), 120_000) });
+        if (r.ok && r.output) {
+          return {
+            ok: true,
+            code: String(r.output),
+            how: 'Fulcrum static engine: SSA + payload envelope peel + bounded evaluation + CFG structuring (vendored MEGA engine)',
+            verification: { status: 'partial', sourceRecovered: false, equivalenceVerified: false, note: String(r.output).split('\n')[0] },
+          };
+        }
+        megaError = String(r.error || 'fulcrum static pass produced no candidate').slice(0, 200);
+      }
+    } catch (e) {
+      megaError = String(e?.message || e).slice(0, 200);
+    }
+  }
+  if (hasAeroFulcrum()) {
+    const aero = await deobfuscateAeroFulcrum(text, { filename, timeoutMs });
+    if (aero && aero.ok) return aero;
+    if (!aero || aero.error) megaError = megaError ? `${megaError}; ${aero?.error || 'aero fallback missed'}` : (aero?.error || megaError);
+  }
+  return { ok: false, error: megaError || 'no Fulcrum engine available' };
 }

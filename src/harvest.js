@@ -10,7 +10,6 @@
 import { fileURLToPath } from 'node:url';
 import { spawnHardened } from './security.js';
 import { logger } from './logger.js';
-import { hasLua53, runLua53Jailed } from './lua53-runner.js';
 
 const workerPath = fileURLToPath(new URL('./harvester-worker.js', import.meta.url));
 
@@ -39,14 +38,8 @@ export async function harvestConstants(inputPath, { timeoutMs = 120_000, budget 
   if (!line) return { ok: false, error: 'harvest worker produced no result' };
   try {
     const data = JSON.parse(line);
-    if (!data.ok) {
-      if (hasLua53()) {
-        const l53 = await runLua53Jailed(inputPath, { timeoutMs });
-        if (l53.ok) return l53;
-      }
-      return { ok: false, error: data.error || 'harvest failed' };
-    }
-    const fengariRes = {
+    if (!data.ok) return { ok: false, error: data.error || 'harvest failed' };
+    return {
       ok: true,
       ran: data.ran,
       strings: data.strings || [],
@@ -54,13 +47,6 @@ export async function harvestConstants(inputPath, { timeoutMs = 120_000, budget 
       log: data.log || [],
       runError: data.runError,
     };
-    if (hasLua53() && fengariRes.chunks.length === 0 && (fengariRes.runError || fengariRes.strings.length < 3)) {
-      const l53 = await runLua53Jailed(inputPath, { timeoutMs });
-      if (l53.ok && (l53.chunks.length > 0 || l53.strings.length > fengariRes.strings.length || (l53.ran && !fengariRes.ran))) {
-        return l53;
-      }
-    }
-    return fengariRes;
   } catch (e) {
     logger.warn({ err: String(e.message || e).slice(0, 150) }, 'harvest: bad worker output');
     return { ok: false, error: 'harvest output parse failed' };
@@ -78,12 +64,7 @@ const liftWorkerPath = fileURLToPath(new URL('./vm-lift-worker.js', import.meta.
  */
 export async function liftVM(inputPath, { timeoutMs = 120_000 } = {}) {
   const wallMs = Math.max(5_000, timeoutMs - 10_000);
-  // The lift worker shares the Render container's memory limit with the bot.
-  // A 512 MB child heap can OOM-kill the entire service before its timeout and
-  // prevent any result from being sent. Keep the child bounded and let the
-  // pipeline return a graceful miss to the static fallback instead.
-  const liftHeapMb = Math.max(160, Math.min(256, Number.parseInt(process.env.VM_LIFT_HEAP_MB || '192', 10) || 192));
-  const r = await spawnHardened(process.execPath, [`--max-old-space-size=${liftHeapMb}`, liftWorkerPath, inputPath, String(wallMs)], {
+  const r = await spawnHardened(process.execPath, [liftWorkerPath, inputPath, String(wallMs)], {
     timeoutMs,
     label: 'vm-lift',
     maxBuffer: 64 * 1024 * 1024,
@@ -92,45 +73,20 @@ export async function liftVM(inputPath, { timeoutMs = 120_000 } = {}) {
     return { ok: false, error: `vm-lift worker exit ${r.code}${r.killed ? ' (timeout)' : ''}` };
   }
   const line = r.stdout.trim().split('\n').filter(Boolean).pop();
-  if (!line) {
-    if (hasLua53()) {
-      const l53 = await runLua53Jailed(inputPath, { timeoutMs });
-      if (l53.ok) return { ...l53, lift: null, v14wire: null };
-    }
-    return { ok: false, error: 'vm-lift worker produced no result' };
-  }
+  if (!line) return { ok: false, error: 'vm-lift worker produced no result' };
   try {
     const data = JSON.parse(line);
-    if (!data.ok) {
-      if (hasLua53()) {
-        const l53 = await runLua53Jailed(inputPath, { timeoutMs });
-        if (l53.ok) return { ...l53, lift: null, v14wire: null };
-      }
-      return { ok: false, error: data.error || 'vm-lift failed' };
-    }
-    const fengariRes = {
+    if (!data.ok) return { ok: false, error: data.error || 'vm-lift failed' };
+    return {
       ok: true,
       ran: data.ran,
       strings: data.strings || [],
       chunks: data.chunks || [],
       lift: data.lift || null,
       log: data.log || [],
-      envlog: data.envlog || null,
       runError: data.runError,
       v14wire: data.v14wire || null,
     };
-    const emptyHit = fengariRes.chunks.length === 0 && fengariRes.strings.length < 3 && !fengariRes.lift?.snap;
-    if (hasLua53() && (emptyHit || (fengariRes.runError && fengariRes.chunks.length === 0))) {
-      const l53 = await runLua53Jailed(inputPath, { timeoutMs });
-      if (l53.ok && (l53.chunks.length > 0 || l53.strings.length > fengariRes.strings.length || (l53.ran && !fengariRes.ran))) {
-        return {
-          ...l53,
-          lift: fengariRes.lift,
-          v14wire: fengariRes.v14wire,
-        };
-      }
-    }
-    return fengariRes;
   } catch (e) {
     logger.warn({ err: String(e.message || e).slice(0, 150) }, 'vm-lift: bad worker output');
     return { ok: false, error: 'vm-lift output parse failed' };
@@ -162,36 +118,10 @@ export function reconstructPool(strings) {
   const kept = [];
   const seen = new Set();
   let dropped = 0;
-  const rawList = Array.isArray(strings) ? strings : [];
-  for (let i = 0; i < rawList.length; i++) {
-    const s = String(rawList[i] ?? '');
+  for (const raw of strings || []) {
+    const s = String(raw ?? '');
     if (!isMostlyPrintable(s)) { dropped += 1; continue; }
     if (SELF_NOISE.test(s)) { dropped += 1; continue; }
-    // Collapse sequential string-builder fragments:
-    //  a) prefix chains: `"gam"`, `"game"`
-    //  b) multi-chunk concat runs: `"rem"`, `"ove"`, `"remove"` or `"wsN"`, `"myK"`, `"87A"`, `"qYe"`, `"wsNmyK87AqYe6Z"`
-    if (s.length >= 1 && s.length <= 8 && i + 1 < rawList.length) {
-      let acc = s;
-      let skipTo = -1;
-      const limit = Math.min(rawList.length - 1, i + 8);
-      for (let k = i + 1; k <= limit; k++) {
-        const piece = String(rawList[k] ?? '');
-        if (piece === acc || (acc.length >= 3 && piece.length > acc.length && piece.length <= acc.length + 3 && piece.startsWith(acc))) {
-          skipTo = k;
-          break;
-        }
-        if (piece.length >= 1 && piece.length <= 8 && acc.length + piece.length <= 64) {
-          acc += piece;
-        } else {
-          break;
-        }
-      }
-      if (skipTo !== -1) {
-        dropped += skipTo - i;
-        i = skipTo - 1;
-        continue;
-      }
-    }
     if (seen.has(s)) { dropped += 1; continue; }
     seen.add(s);
     kept.push(s);

@@ -4,11 +4,39 @@
  *  - prefix: ctx = { isSlash: false, message, reply(payload) }
  * Both expose: options (map of resolved values), attachments (array), userId, client.
  */
-import { AttachmentBuilder } from 'discord.js';
+import { AttachmentBuilder, MessageFlags } from 'discord.js';
 import { fetchFromUrl, looksLikeUrl } from './fetchurl.js';
 import { logger } from './logger.js';
 
 const MAX_FALLBACK_FILE = 8 * 1024 * 1024;
+
+/**
+ * v2.35.0 — Components V2 flag safety net.
+ * Any payload whose components include V2 builders (container / section /
+ * text display / media gallery / file) MUST carry MessageFlags.IsComponentsV2,
+ * or Discord rejects it with "components[0][UNION_TYPE_CHOICES]: Value of
+ * field \"type\" must be one of (1,)" and every caller falls back to plain
+ * text. Builders that forgot the flag (or hand-rolled payload objects) get it
+ * OR-ed in here — one fix for every reply path (reply / send / followUp).
+ */
+const V2_COMPONENT_TYPES = new Set([9, 10, 12, 13, 17]);
+function normalizeV2Flags(payload) {
+  try {
+    if (!payload || typeof payload !== 'object' || !Array.isArray(payload.components) || !payload.components.length) {
+      return payload;
+    }
+    const hasV2 = payload.components.some((comp) => {
+      try {
+        const j = comp?.toJSON ? comp.toJSON() : comp;
+        return j && V2_COMPONENT_TYPES.has(Number(j.type));
+      } catch { return false; }
+    });
+    if (!hasV2) return payload;
+    const cur = typeof payload.flags === 'number' ? payload.flags : 0;
+    if (cur & MessageFlags.IsComponentsV2) return payload;
+    return { ...payload, flags: cur | MessageFlags.IsComponentsV2 };
+  } catch { return payload; }
+}
 
 function extractFallbackTextAndLinks(payload) {
   const texts = [];
@@ -84,6 +112,7 @@ export function makeCtx({ interaction = null, message = null, client }) {
       }
     },
     async reply(payload) {
+      payload = normalizeV2Flags(payload);
       if (interaction) {
         try {
           if (interaction.deferred || interaction.replied) {
@@ -164,6 +193,7 @@ export function makeCtx({ interaction = null, message = null, client }) {
      * ALWAYS lands.
      */
     async send(payload) {
+      payload = normalizeV2Flags(payload);
       if (interaction) {
         try {
           if (!interaction.deferred && !interaction.replied) {

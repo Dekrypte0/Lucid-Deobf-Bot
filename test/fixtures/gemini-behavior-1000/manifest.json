@@ -1,0 +1,17 @@
+{
+  "count": 1000,
+  "design": "behavior-based Roblox/Luau semantic tests; no presence-only API probes",
+  "categories": {
+    "01_datatypes": 100,
+    "02_math_string_table": 100,
+    "03_instances_core": 100,
+    "04_ui": 100,
+    "05_effects": 100,
+    "06_constraints": 100,
+    "07_events": 100,
+    "08_services": 100,
+    "09_state_collections": 100,
+    "10_mixed": 100
+  },
+  "source_reference_count": 133
+}

@@ -21,9 +21,8 @@ const ENV_ALLOWLIST = new Set([
   'LANG', 'LC_ALL', 'LC_CTYPE', 'LANGUAGE',
   'TMPDIR', 'TEMP', 'TMP',
   'TZ', 'TERM',
-  // .NET host resolution for the vendored MoonSec V3 devirtualizer and the
-  // prebuilt .NET family engines. Neither variable is secret-shaped.
-  'DOTNET_ROOT', 'DOTNET_ROLL_FORWARD',
+  // Windows process basics (CreateProcess / Python startup); never secrets.
+  'SYSTEMROOT', 'WINDIR', 'COMSPEC', 'PATHEXT',
   'NO_NETWORK', 'BYPASSX_DEOBF_NO_NETWORK',
 ]);
 
@@ -42,6 +41,11 @@ export function buildSandboxEnv() {
   }
   out.BYPASSX_DEOBF_NO_NETWORK = '1';
   out.NO_NETWORK = '1';
+  // Disciplined Python children: UTF-8 piped output, no .pyc litter in vendor/.
+  out.PYTHONDONTWRITEBYTECODE = '1';
+  out.PYTHONUTF8 = '1';
+  out.PYTHONIOENCODING = 'utf-8';
+  out.PYTHONUNBUFFERED = '1';
   for (const key of Object.keys(out)) {
     if (ENV_DENYLIST.has(key)) { delete out[key]; continue; }
     if (/(?:^|_)(TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|PRIVATE_KEY)(?:$|_)/i.test(key)) delete out[key];
@@ -81,31 +85,17 @@ process.once('SIGTERM', () => termHandler('SIGTERM'));
  * Spawn a process with all hardening applied.
  * Resolves { code, stdout, stderr, killed, pid }.
  */
-const EXTRA_ENV_ALLOWLIST = new Set([
-  'PATH', 'LUAU_BIN', 'LUAU_AST_BIN', 'PYTHON_BIN', 'PYTHONDONTWRITEBYTECODE', 'DEOB_ROOT',
-  'DOTNET_ROOT', 'DOTNET_ROLL_FORWARD',
-]);
-
-export function spawnHardened(binaryPath, args, { cwd, timeoutMs = 120_000, maxBuffer = 32 * 1024 * 1024, label = 'proc', killSignal = 'SIGKILL', extraEnv = null } = {}) {
+export function spawnHardened(binaryPath, args, { cwd, timeoutMs = 120_000, maxBuffer = 32 * 1024 * 1024, label = 'proc', killSignal = 'SIGKILL', input } = {}) {
   const safeArgs = validateArgs(args);
   const env = buildSandboxEnv();
-  // Callers may add a small allowlist of tool-resolution vars (interpreter
-  // paths for vendored engines). Deny-listed/secret-shaped keys still never
-  // reach the child.
-  if (extraEnv && typeof extraEnv === 'object') {
-    for (const [key, value] of Object.entries(extraEnv)) {
-      if (!EXTRA_ENV_ALLOWLIST.has(key) || typeof value !== 'string' || !value || /[\0\r\n]/.test(value)) continue;
-      if (ENV_DENYLIST.has(key) || /(?:^|_)(TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|PRIVATE_KEY)(?:$|_)/i.test(key)) continue;
-      env[key] = value;
-    }
-  }
+  const wantsStdin = input !== undefined && input !== null;
   return new Promise((resolve) => {
     let child;
     try {
       child = spawn(binaryPath, safeArgs, {
         cwd,
         env,
-        stdio: ['ignore', 'pipe', 'pipe'],
+        stdio: [wantsStdin ? 'pipe' : 'ignore', 'pipe', 'pipe'],
         detached: false,
         windowsHide: true,
         killSignal,
@@ -113,6 +103,13 @@ export function spawnHardened(binaryPath, args, { cwd, timeoutMs = 120_000, maxB
     } catch (e) {
       resolve({ code: 1, stdout: '', stderr: String(e.message || e).slice(0, 400), killed: false, pid: null });
       return;
+    }
+    if (wantsStdin) {
+      // Child may exit before draining stdin (EPIPE) - never let that become
+      // an unhandled stream error that crashes the bot.
+      child.stdin.on('error', () => { /* child closed stdin early */ });
+      try { child.stdin.end(Buffer.isBuffer(input) ? input : String(input), 'utf8'); }
+      catch { /* stream already gone */ }
     }
     activeChildren.add(child);
     const pid = child.pid || null;

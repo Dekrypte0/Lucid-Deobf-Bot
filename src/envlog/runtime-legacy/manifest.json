@@ -1,0 +1,81 @@
+{
+  "baselineBefore": "2026-12-07T20:00:00+00:00",
+  "recoveredFrom": "completed local edit history, reversed with exact hunk validation",
+  "reversedFileEdits": 29,
+  "modules": [
+    "datetime.luau",
+    "random.luau",
+    "datatypes.luau",
+    "trace.luau",
+    "analysis.luau",
+    "classes.luau",
+    "services.luau",
+    "api.luau",
+    "dumper.luau",
+    "path2d.luau",
+    "instances.luau",
+    "reflection.luau",
+    "unicode-data.luau",
+    "unicode.luau",
+    "spatial.luau",
+    "world.luau",
+    "modules.luau",
+    "filesystem.luau",
+    "envlog.luau"
+  ],
+  "historicalSourceHashes": {
+    "src/envlog/runtime/envlog.luau": "32df9e922eba625885d6fe69bbb15e91d8d4dfd904812f2916bc5ad86951202b",
+    "src/envlog/runtime/datatypes.luau": "21d6ed37d68ad84be0453a397bb690964a180b028c86523d3301dc5573e68d87",
+    "src/envlog/runtime/world.luau": "acce49004cf68318621ff78cf054685a4bd424dfb090704c44c905eed6b903f3",
+    "src/envlog/runner.js": "9178ca68b3cafc4db4caaa80df4efcb00f624c6199027f143193dd3e830a5eb1",
+    "src/envlog/bundle.js": "ec3c4e3e19f08005b79c48cdc3a1ae5c8736722d1f92600185a065e3e610e378",
+    "src/envlog/runtime/instances.luau": "21a6c3badd085bf32cbc4667bb4a8c9a8f54f8df6230eaa32781865bceca6cd5"
+  },
+  "files": {
+    "src/envlog/runtime-legacy/datetime.luau": "516a1296a67e97e5ccef959aa8ad046140a487a7692d3ed54f3622ceee4f0cdd",
+    "src/envlog/runtime-legacy/random.luau": "105f548f9e39c1dbdc0812b2625d51c9262386f853dc9e4f94c0c999034bc5a4",
+    "src/envlog/runtime-legacy/datatypes.luau": "21d6ed37d68ad84be0453a397bb690964a180b028c86523d3301dc5573e68d87",
+    "src/envlog/runtime-legacy/trace.luau": "231f154b6819887980185f0f021115795839bd6d93b9a40f7c1a390544330ad8",
+    "src/envlog/runtime-legacy/analysis.luau": "a0700ea2d1014ea20703d5c3534a514449a092534b887e3cc27f75e6e4e8e4b3",
+    "src/envlog/runtime-legacy/classes.luau": "274415a8b858ce2e9e29d51822fb3f6ff966e002408ba4cfdcd01b8ce27b62f3",
+    "src/envlog/runtime-legacy/services.luau": "37285437b7ad7d4207b973d3cde7952e2164c08938f77c62afc3c1dd572a7fc7",
+    "src/envlog/runtime-legacy/api.luau": "7a8fde1231577bb69d83c54176a52e1e344923f012da61b5ea5f016b6edd9a6a",
+    "src/envlog/runtime-legacy/dumper.luau": "27ec7fb70b320e8617c0474a730172ae9b3f362a2fb1600b52c7aa34a80e7de0",
+    "src/envlog/runtime-legacy/path2d.luau": "280daa7754312bf1bb3bc8753285873fd9ef5939024d82b3b6b7f8639b20a9b7",
+    "src/envlog/runtime-legacy/instances.luau": "21a6c3badd085bf32cbc4667bb4a8c9a8f54f8df6230eaa32781865bceca6cd5",
+    "src/envlog/runtime-legacy/reflection.luau": "2efd1b52a84e7e2faef79e9e0d2c7bd1202fd4cf932c87dd85b4e032574b30fa",
+    "src/envlog/runtime-legacy/unicode-data.luau": "05f648c457d6ae72e69117d4e399c1b530882c6136747c5159a0280bca8fbd42",
+    "src/envlog/runtime-legacy/unicode.luau": "324b1ad71f05a1032214f204278fcf7a8323481cd0b60c7c5f2b33840c1b47d3",
+    "src/envlog/runtime-legacy/spatial.luau": "054de7b9df1e05db6cc3b9176d66e83e33679f890c3dc25ebe0c70672bb0c9fe",
+    "src/envlog/runtime-legacy/world.luau": "acce49004cf68318621ff78cf054685a4bd424dfb090704c44c905eed6b903f3",
+    "src/envlog/runtime-legacy/modules.luau": "09f86b0298bf993cc97e8fc4044cfebfadb0b0126a811e2ae78967b1b8c5b7f1",
+    "src/envlog/runtime-legacy/filesystem.luau": "61bce9362748f2c4e2edf93016cf98020c5f48879313d960ce0011b434d063c6",
+    "src/envlog/runtime-legacy/envlog.luau": "32df9e922eba625885d6fe69bbb15e91d8d4dfd904812f2916bc5ad86951202b",
+    "src/envlog/runner-legacy.js": "a3c1b99929abf459e513069d08836b10a234f3b6af6009d4ddd0c5ef5dbb3360",
+    "src/envlog/bundle-legacy.js": "65073eee2237ca342d1bce8b8831cd82a99829074cffc7839d2e5b5b6103f478"
+  },
+  "routingAdjustments": [
+    "runner imports bundle-legacy",
+    "bundle reads runtime-legacy"
+  ],
+  "postRecoveryFixes": [
+    {
+      "member": "DataModel.OpenScreenshotsFolder",
+      "reason": "Reject script calls with the RobloxScript capability error instead of succeeding through a no-op stub.",
+      "files": {
+        "src/envlog/runtime-legacy/world.luau": {
+          "previousSha256": "acce49004cf68318621ff78cf054685a4bd424dfb090704c44c905eed6b903f3",
+          "sha256": "92c8fb6e2abbc1e703e45409b74a242cbb391806082f25de8a845daabc775506"
+        },
+        "src/envlog/runtime/world.luau": {
+          "previousSha256": "909422c3428fa680f81cd57343decc3b31b1b1ab2830e126be42135cc4229f65",
+          "sha256": "984d65912e7d298c313f4acd04f51b865d3b816369e473caafc1ea52047f1c3d"
+        }
+      },
+      "runtimeSha256": {
+        "legacy": "f7c2ebf38a0155dc9962ab3152e6bff564ddf8dc194af654df26119843917835",
+        "premium": "139fb19b662585ad6510b3466a3d95ce3fc4aa787718221c51c01b962c60fd9c"
+      }
+    }
+  ]
+}

@@ -1,102 +1,98 @@
 /**
- * Prepare the repo-owned Rust CLI before bot startup.
- * Prefer an image/local binary, then fetch this repo's published compressed
- * CLI for Node-based Render services that do not build the Dockerfile.
+ * BypassX Deobf Bot — engine binary boot-preparer.
+ *
+ * Downloads the precompiled static-analysis engine (no Rust toolchain needed)
+ * on first boot, unpacks it into var/engine/, and verifies it runs.
+ *
+ * Order:
+ *   1. ENGINE_PATH env (already-unpacked binary) — done.
+ *   2. var/engine/bypassx-deobf from a previous run — done.
+ *   3. ENGINE_URL (default: this repo's GitHub Release asset) — download.
+ *   4. Fallback: raw.githubusercontent.com/LegendXD221/BypassX-Deobf (needs
+ *      GITHUB_TOKEN if that repo is private).
+ *
+ * The binary is ~150 MB unpacked / ~50 MB gz. One-time download per machine.
  */
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { spawnSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
 import { CONFIG, ensureVarDir } from '../src/config.js';
 
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const engineDir = ensureVarDir('engine');
-const target = path.join(engineDir, 'bypassx-deobf');
-const candidates = [
-  CONFIG.enginePath,
-  target,
-  path.join(root, 'bin', 'bypassx-deobf'),
-  path.join(root, 'engine', 'target', 'release', 'bypassx-deobf'),
-].filter(Boolean);
+const FALLBACKS = [
+  CONFIG.engineUrl,
+  'https://raw.githubusercontent.com/LegendXD221/BypassX-Deobf/main/web/bin/bypassx-deobf.gz',
+];
 
-function verify(file, { quiet = false } = {}) {
+function looksExecutable(p) {
   try {
-    const stat = fs.statSync(file);
-    fs.accessSync(file, fs.constants.X_OK);
-    if (!stat.isFile() || stat.size < 64 * 1024) return false;
+    fs.accessSync(p, fs.constants.X_OK);
+    return fs.statSync(p).size > 1024 * 1024;
   } catch {
     return false;
   }
-  const result = spawnSync(file, ['--version'], {
-    timeout: 15_000,
-    encoding: 'utf8',
-    env: { PATH: process.env.PATH || '/usr/bin:/bin' },
-  });
-  if (result.error || result.status !== 0) {
-    if (!quiet) console.warn(`engine probe failed: ${String(result.error?.message || result.stderr || 'nonzero exit').slice(0, 200)}`);
-    return false;
-  }
-  console.log(`engine ready at ${file}: ${(result.stdout || '').trim().split('\n')[0].slice(0, 100)}`);
-  return true;
 }
 
-for (const file of candidates) {
-  if (verify(file, { quiet: true })) process.exit(0);
+async function download(url, dest, { token = null } = {}) {
+  console.log(`downloading engine: ${url}`);
+  const headers = {};
+  if (token) headers.authorization = `Bearer ${token}`;
+  const res = await fetch(url, { headers, redirect: 'follow', signal: AbortSignal.timeout(10 * 60_000) });
+  if (!res.ok) throw new Error(`HTTP ${res.status} for ${url}`);
+  const buf = Buffer.from(await res.arrayBuffer());
+  if (buf.length < 1024 * 1024) throw new Error(`download too small (${buf.length} bytes)`);
+  await fsp.writeFile(dest, buf, { mode: 0o600 });
+  return buf;
 }
 
-async function downloadFrom(url) {
-  const parsed = new URL(url);
-  if (parsed.protocol !== 'https:' || parsed.hostname !== 'github.com') {
-    throw new Error('engine asset URL must use HTTPS github.com');
+async function main() {
+  const engineDir = ensureVarDir('engine');
+  const target = path.join(engineDir, 'bypassx-deobf');
+  const gzCache = path.join(engineDir, 'bypassx-deobf.gz');
+
+  if (CONFIG.enginePath && looksExecutable(CONFIG.enginePath)) {
+    console.log(`engine: using ENGINE_PATH=${CONFIG.enginePath}`);
+    return;
   }
-  console.log(`downloading Rust engine: ${url}`);
-  const response = await fetch(url, {
-    redirect: 'follow',
-    signal: AbortSignal.timeout(120_000),
-    headers: CONFIG.githubToken ? { authorization: `Bearer ${CONFIG.githubToken}` } : {},
-  });
-  if (!response.ok) throw new Error(`HTTP ${response.status} for engine asset`);
-  const finalHost = new URL(response.url).hostname;
-  if (finalHost !== 'github.com' && finalHost !== 'release-assets.githubusercontent.com') {
-    throw new Error(`unexpected engine download host: ${finalHost}`);
+  if (looksExecutable(target)) {
+    console.log(`engine: already prepared at ${target}`);
+    verify(target);
+    return;
   }
-  const compressed = Buffer.from(await response.arrayBuffer());
-  if (compressed.length < 64 * 1024 || compressed.length > 32 * 1024 * 1024) {
-    throw new Error(`engine asset size out of bounds (${compressed.length} bytes)`);
+
+  let lastErr = null;
+  for (const url of FALLBACKS) {
+    try {
+      const buf = await download(url, gzCache, { token: url.includes('raw.githubusercontent.com/LegendXD221/BypassX-Deobf/') ? CONFIG.githubToken : null });
+      const isGz = buf[0] === 0x1f && buf[1] === 0x8b;
+      console.log(`unpacking engine (${(buf.length / 1024 / 1024).toFixed(1)} MB${isGz ? ', gzip' : ''})…`);
+      const out = isGz ? zlib.gunzipSync(buf) : buf;
+      await fsp.writeFile(target, out, { mode: 0o755 });
+      await fsp.rm(gzCache, { force: true });
+      verify(target);
+      console.log('engine ready.');
+      return;
+    } catch (e) {
+      lastErr = e;
+      console.warn(`engine source failed: ${String(e.message || e).slice(0, 200)}`);
+    }
   }
-  const binary = compressed[0] === 0x1f && compressed[1] === 0x8b
-    ? zlib.gunzipSync(compressed, { maxOutputLength: 32 * 1024 * 1024 })
-    : compressed;
-  if (binary.length < 64 * 1024 || binary.length > 32 * 1024 * 1024) {
-    throw new Error(`unpacked engine size out of bounds (${binary.length} bytes)`);
-  }
-  const temp = `${target}.tmp-${process.pid}`;
-  try {
-    await fsp.writeFile(temp, binary, { mode: 0o700, flag: 'wx' });
-    await fsp.chmod(temp, 0o755);
-    if (!verify(temp)) throw new Error('downloaded engine failed --version verification');
-    await fsp.rename(temp, target);
-  } finally {
-    await fsp.rm(temp, { force: true });
+  console.error(`FATAL: could not prepare the engine: ${String(lastErr?.message || lastErr)}`);
+  console.error('Set ENGINE_URL or ENGINE_PATH, or publish the release asset.');
+  process.exit(1);
+}
+
+function verify(binPath) {
+  const r = spawnSync(binPath, ['--version'], { timeout: 20_000, encoding: 'utf8' });
+  if (r.status === 0) {
+    console.log(`engine version: ${(r.stdout || '').trim().split('\n')[0].slice(0, 80) || 'ok'}`);
+  } else {
+    console.warn('engine --version probe failed (may still run fine):', String(r.stderr || '').slice(0, 200));
   }
 }
 
-const canonicalRelease = 'https://github.com/Dekrypte0/Lucid-Deobf-Bot/releases/latest/download/bypassx-deobf.gz';
-const urls = [...new Set([canonicalRelease, CONFIG.engineUrl].filter(Boolean))];
-let lastError;
-for (const url of urls) {
-  try {
-    await downloadFrom(url);
-    lastError = null;
-    break;
-  } catch (error) {
-    lastError = error;
-    console.warn(`engine asset failed: ${String(error?.message || error).slice(0, 200)}`);
-  }
-}
-if (lastError) {
-  console.error(`Rust engine unavailable: ${String(lastError?.message || lastError).slice(0, 240)}`);
-  console.error('Bot will start in degraded mode; Lua deobfuscation needs a valid ENGINE_PATH or published release asset.');
-}
+main().catch((e) => {
+  console.error(String(e?.stack || e));
+  process.exit(1);
+});

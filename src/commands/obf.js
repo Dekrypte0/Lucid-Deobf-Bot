@@ -83,18 +83,18 @@ export default {
     const t0 = Date.now();
     const secs = () => `${((Date.now() - t0) / 1000).toFixed(1)}s`;
     const status = await ctx.statusReply(
-      `<@${ctx.userId}> obfuscating Your Code${known ? ` (\`${known}\`)` : ''} · Xfuscator (${version}) …`,
+      `<@${ctx.userId}> obfuscating Your Code${known ? ` (\`${known}\`)` : ''} with Xfuscator (${version}) …`,
     );
 
     let att;
     try {
       att = await getInputBuffer(ctx, { maxBytes: Math.min(CONFIG.maxUploadBytes, MAX_OBF_BYTES) });
     } catch (e) {
-      await status.update(`❌ <@${ctx.userId}> download failed (${secs()}) — details below.`);
+      await status.update(`❌ <@${ctx.userId}> couldn't download the input (${secs()}) — details below.`);
       return ctx.send(errorReply('Download failed', String(e.message || e).slice(0, 300)));
     }
     if (att.error) {
-      await status.update(`❌ <@${ctx.userId}> invalid input — details below.`);
+      await status.update(`❌ <@${ctx.userId}> no valid input — details below.`);
       return ctx.send(errorReply('No input', att.error));
     }
 
@@ -117,19 +117,16 @@ export default {
 
     let paste = null;
     try {
-      paste = await Promise.race([
-        createPaste({
-          title: `Xfuscator (${version}) — ${att.filename || 'input.lua'}`,
-          text: r.code,
-        }),
-        new Promise((_, rej) => setTimeout(() => rej(new Error('pastefy upload timed out (15s)')), 15_000)),
-      ]);
+      paste = await createPaste({
+        title: `Xfuscator (${version}) — ${att.filename || 'input.lua'}`,
+        text: r.code,
+      });
     } catch (e) {
       logger.warn({ err: String(e.message || e) }, 'obf: pastefy upload failed — delivering file attachment instead');
     }
 
     logger.info({ name: att.filename, version, in: r.stats.originalBytes, out: r.stats.outputBytes, cmd: 'obf' }, 'obf: success');
-    await status.update(`✅ <@${ctx.userId}> Xfuscator build complete (${secs()})`);
+    await status.update(`✅ <@${ctx.userId}> obfuscated in ${secs()} — your Xfuscator build is below 👇`);
     return ctx.send(obfReply({
       version,
       code: r.code,

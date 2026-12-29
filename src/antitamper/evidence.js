@@ -1,110 +1,111 @@
 /**
- * Lucid Deobf Bot — AntiTamper V3 persistent evidence store (VPS edition).
+ * AntiTamper evidence store (v2.25.0 → V5).
  *
- * The old engine was shaped by Render's ephemeral disk: every tamper signal
- * (defused vectors, escalation adoptions, jail sanity results) evaporated with
- * the container. On the persistent VPS the signals are worth KEEPING:
+ * Append-only JSONL at var/antitamper-evidence.jsonl (capped: rotate at
+ * MAX_LINES). Every defusal, env-write, envlog capture and self-guard event
+ * lands here so "no errors" claims are always backed by the evidence.
  *
- *   • append-only JSONL at var/antitamper/evidence.jsonl (one event per line)
- *   • capped + self-pruning: newest 5000 lines survive (prune on write)
- *   • failure-safe: every I/O path is try/catch — evidence NEVER breaks a run
- *   • summary(last) aggregates recent lines for /stats-style surfaces
- *
- * Event shapes (type discriminator):
- *   { type:'defuse',  vectors:[{id,count}], bytesSaved, file }
- *   { type:'envlog',  reads:[{n,c}], writes:[{n,c}], file }
- *   { type:'boot',    audit:{ok, issues[]}, pid }
- *   { type:'logger',  verdict, chunks, strings, notable:[{kind,preview}] }
+ * NEVER throws — the store must never block the pipeline (never-fail
+ * semantics). Disk failures degrade to in-memory only.
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { CONFIG, ensureVarDir } from '../config.js';
+import { logger } from '../logger.js';
 
-const MAX_LINES = 5000;
-const MAX_BYTES_PER_LINE = 32 * 1024;
+const MAX_LINES = 4000;
+const CAP = 120; // per-category in-memory slice cap for summary()
 
-let dirPromise = null;
-function evidencePath() {
-  if (!dirPromise) dirPromise = ensureVarDir('antitamper');
-  return path.join(String(dirPromise), 'evidence.jsonl');
-}
+let storePath = null;
+try { storePath = path.join(ensureVarDir('antitamper'), 'evidence.jsonl'); } catch { /* var dir unavailable */ }
 
-/** Append one evidence event. Never throws. */
-export function record(entry) {
-  try {
-    if (!entry || typeof entry !== 'object') return false;
-    const line = JSON.stringify({ ts: new Date().toISOString(), ...entry });
-    if (line.length > MAX_BYTES_PER_LINE) return false;
-    const file = evidencePath();
-    fs.appendFileSync(file, line + '\n', { mode: 0o600 });
-    prune(file);
-    return true;
-  } catch {
-    return false;
+const mem = {
+  events: [],       // [{ ts, type, ...fields }]
+  envWrites: new Map(), // name -> count
+  envReads: new Map(),
+  selfGuardEvents: [], // [{ ts, kind, weight }]
+};
+
+let bootMarker = null;
+
+function push(obj) {
+  obj.ts = obj.ts || new Date().toISOString();
+  mem.events.push(obj);
+  if (mem.events.length > CAP) mem.events.shift();
+  if (storePath) {
+    try {
+      fs.appendFileSync(storePath, JSON.stringify(obj) + '\n');
+      // cap the file — rewrite keeping the tail
+      try {
+        const st = fs.statSync(storePath);
+        if (st.size > MAX_LINES * 220) {
+          const lines = fs.readFileSync(storePath, 'utf8').trim().split('\n').slice(-Math.floor(MAX_LINES / 2));
+          fs.writeFileSync(storePath, lines.join('\n') + '\n');
+        }
+      } catch { /* stat race — ignore */ }
+    } catch { /* read-only fs — memory only */ }
   }
 }
 
-/** Keep the newest MAX_LINES lines. Never throws. */
-function prune(file) {
+/** Record an evidence event. Known types:
+ *  defuse {vectors, bytesSaved, file} · envlog {envWrites, envReads}
+ *  selfguard {kind, weight} · egress {blocked, recovered} · note {text} */
+export function record(event) {
   try {
-    const st = fs.statSync(file);
-    if (st.size < 4 * 1024 * 1024) return; // fast path: small store, skip prune
-    const raw = fs.readFileSync(file, 'utf8');
-    const lines = raw.split('\n').filter(Boolean);
-    if (lines.length <= MAX_LINES) return;
-    fs.writeFileSync(file, lines.slice(-MAX_LINES).join('\n') + '\n', { mode: 0o600 });
-  } catch { /* best effort */ }
+    if (!event || typeof event !== 'object') return;
+    push({ ...event });
+    if (event.type === 'envlog') {
+      for (const [k, v] of Object.entries(event.envWrites || {})) mem.envWrites.set(k, (mem.envWrites.get(k) || 0) + v);
+      for (const [k, v] of Object.entries(event.envReads || {})) mem.envReads.set(k, (mem.envReads.get(k) || 0) + v);
+    } else if (event.type === 'selfguard') {
+      mem.selfGuardEvents.push({ ts: event.ts, kind: event.kind, weight: event.weight });
+      if (mem.selfGuardEvents.length > CAP) mem.selfGuardEvents.shift();
+    }
+  } catch { /* never throws */ }
 }
 
-/** Aggregate the most recent events. Never throws. Returns null when empty. */
-export function summary(last = 500) {
+/**
+ * Boot audit (v2.27.0): run once at startup — audits the jail prelude file
+ * (existence + size floor) and marks the MARKERGATE. Non-fatal by design.
+ */
+export function bootAudit(extra = {}) {
   try {
-    const raw = fs.readFileSync(evidencePath(), 'utf8');
-    const lines = raw.split('\n').filter(Boolean).slice(-last);
-    const out = { lines: lines.length, defusals: 0, vectors: {}, escalations: {}, envWrites: 0, bootIssues: 0, loggerRecordings: 0 };
-    for (const line of lines) {
-      let e;
-      try { e = JSON.parse(line); } catch { continue; }
-      if (e.type === 'defuse') {
-        out.defusals += 1;
-        for (const v of e.vectors || []) out.vectors[v.id] = (out.vectors[v.id] || 0) + v.count;
-      } else if (e.type === 'envlog') {
-        out.envWrites += (e.writes || []).reduce((a, w) => a + (w.c || 0), 0);
-      } else if (e.type === 'boot' && e.audit && !e.audit.ok) {
-        out.bootIssues += 1;
-      } else if (e.type === 'logger') {
-        out.loggerRecordings += 1;
-      }
-    }
-    return out;
-  } catch {
+    const preludePath = path.join(path.dirname(fileURLToPath(import.meta.url)), 'jail-prelude.js');
+    let preludeOk = false;
+    let preludeBytes = 0;
+    try {
+      const st = fs.statSync(preludePath);
+      preludeBytes = st.size;
+      preludeOk = st.size > 2048; // 2KB floor — a truncated prelude fails the audit
+    } catch { /* missing prelude */ }
+    bootMarker = {
+      ts: new Date().toISOString(),
+      preludeOk,
+      preludeBytes,
+      marker: preludeOk ? 'audited' : 'missing-prelude',
+      ...extra,
+    };
+    record({ type: 'boot-audit', ...bootMarker });
+    return bootMarker;
+  } catch (e) {
+    logger.warn({ err: String(e?.message || e).slice(0, 120) }, 'antitamper: boot audit failed (non-fatal)');
     return null;
   }
 }
 
-/**
- * Boot-time jail sanity audit, recorded as evidence. Fire-and-forget from the
- * bot's ready handler — on the VPS this proves at every boot that the jail
- * environment is still production-shaped (env-hardening layers intact).
- */
-export function bootAudit() {
-  try {
-    // lazy import avoids a cycle: sanity.js ← index.js at module-eval time
-    import('./sanity.js')
-      .then((s) => {
-        const res = s.audit ? s.audit() : null;
-        const failures = res && Array.isArray(res.failures) ? res.failures : [];
-        record({
-          type: 'boot',
-          audit: {
-            ok: Boolean(res && res.ok),
-            total: res ? res.total : 0,
-            passed: res ? res.passed : 0,
-            failures: failures.slice(0, 8).map((f) => `${f.profile}/${f.id}: ${String(f.err || '').slice(0, 80)}`),
-          },
-          pid: process.pid,
-        });
-      })
-      .catch(() => { /* sanity unavailable — skip silently */ });
-  } catch { /* never break boot */ }
+/** Aggregate view for /health + dashboards. */
+export function summary() {
+  const top = (m) => [...m.entries()].sort((a, b) => b[1] - a[1]).slice(0, 12).map(([k, v]) => ({ name: k, count: v }));
+  return {
+    total: mem.events.length,
+    booted: Boolean(bootMarker),
+    bootMarker,
+    envWrites: top(mem.envWrites),
+    envReads: top(mem.envReads),
+    selfGuardEvents: mem.selfGuardEvents.slice(-12),
+    last: mem.events.slice(-8),
+  };
 }
+
+export function evidencePath() { return storePath; }

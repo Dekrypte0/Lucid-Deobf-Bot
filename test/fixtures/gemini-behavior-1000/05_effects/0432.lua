@@ -1,0 +1,15 @@
+local success = pcall(function()
+    local x = Instance.new("Smoke")
+    x.Opacity = 0.20
+    x.RiseVelocity = 4
+    x.Size = 5
+    assert(math.abs(x.Opacity - 0.20) < 1e-6)
+    assert(x.RiseVelocity == 4)
+    x:Destroy()
+end)
+
+if success then
+    print("ud")
+else
+    error("dtc bro")
+end

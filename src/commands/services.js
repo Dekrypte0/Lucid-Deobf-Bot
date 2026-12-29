@@ -2,7 +2,7 @@
  * Per-service deobfuscation commands — every supported obfuscator gets its
  * own prefix + slash command that FORCES the pipeline onto that family:
  *
- *   .prom .ms3 .ms2 .lph .clyde .psu .ib2 .hcs .lo .mv .iv .77 .goofy .xh .obfio .luast .prostone
+ *   .prom .ms3 .ms2 .lph .clyde .psu .ib2 .hcs .lo .mv .iv .77 .goofy .luast
  *
  * (.l — Environment Logger — is a separate dumper command, src/commands/logger.js)
  *
@@ -33,13 +33,7 @@ function makeServiceCommand(spec) {
     async run(ctx) {
       return runDeobfJob(ctx, {
         commandName: spec.cmd,
-        forced: {
-          id: spec.serviceId,
-          accept: spec.accept,
-          tag: spec.cmd,
-          label: spec.name,
-          ...(spec.version ? { version: spec.version } : {}),
-        },
+        forced: { id: spec.serviceId, accept: spec.accept, tag: spec.cmd, label: spec.name },
       });
     },
   };

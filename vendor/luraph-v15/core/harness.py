@@ -1,6 +1,5 @@
 import http.server
 import os
-import platform
 import queue
 import re
 import subprocess
@@ -15,57 +14,36 @@ BIN = os.path.join(HERE, "..", "bin") if os.path.exists(os.path.join(HERE, "..",
 RUNTIME_DIR = os.path.join(HERE, "..", "runtime") if os.path.exists(os.path.join(HERE, "..", "runtime")) else HERE
 LUAU_URL = "https://github.com/luau-lang/luau/releases/latest/download/luau-windows.zip"
 
-def _vendor_platform_bin(name):
-    """Platform-matched Luau build from the vendored 2zvh tree, if present."""
-    machine = platform.machine().lower()
-    arch = "aarch64" if machine in ("arm64", "aarch64") else "x86_64" if machine in ("amd64", "x86_64") else machine
-    os_name = "windows" if os.name == "nt" else "macos" if sys.platform == "darwin" else "linux"
-    d = HERE
-    for _ in range(8):
-        if os.path.basename(d) == "vendor":
-            return os.path.join(d, "external", "2zvh-luraph", "src", "bin", f"{os_name}-{arch}", name)
-        parent = os.path.dirname(d)
-        if parent == d:
-            break
-        d = parent
-    return None
-
-
-def _find_luau_bin(name):
-    override = os.environ.get("LUAU_BIN" if name.startswith("luau.") or name == "luau" else "LUAU_AST_BIN")
-    candidates = [override, os.path.join(BIN, name), _vendor_platform_bin(name)]
-    for d in os.environ.get("PATH", "").split(os.pathsep):
-        candidates.append(os.path.join(d, name))
-    for p in candidates:
-        if p and os.path.isfile(p):
-            if os.name != "nt" and not os.access(p, os.X_OK):
-                try:
-                    os.chmod(p, os.stat(p).st_mode | 0o111)
-                except OSError:
-                    continue
-            if os.name == "nt" or os.access(p, os.X_OK):
-                return p
-    return None
-
-
 def find_luau():
     exe = "luau.exe" if os.name == "nt" else "luau"
-    found = _find_luau_bin(exe)
-    if found:
-        return found
-    checked = ", ".join(str(c) for c in (os.path.join(BIN, exe), _vendor_platform_bin(exe)) if c)
-    sys.exit("luau runtime not found offline. Checked " + checked +
-             ", LUAU_BIN and PATH. Provision the patched Luau binaries first.")
-
+    local = os.path.join(BIN, exe)
+    if os.path.exists(local):
+        return local
+    for d in os.environ.get("PATH", "").split(os.pathsep):
+        p = os.path.join(d, exe)
+        if os.path.exists(p):
+            return p
+    if os.name != "nt":
+        sys.exit("luau not found: build it with `python deobf/build_luau.py` (needs git, cmake, a C++ "
+                 "compiler) or put one in " + BIN)
+    if os.environ.get("BYPASSX_DEOBF_NO_NETWORK") or os.environ.get("NO_NETWORK") or os.environ.get("LUCID_OFFLINE"):
+        sys.exit("luau runtime missing for this platform and offline mode forbids downloading: place "
+                 + exe + " in " + BIN + " (see scripts/prepare-aero-runtime.mjs)")
+    print("[*] downloading Luau runtime...", file=sys.stderr)
+    print("[!] stock Luau lacks the Vector3 members (v:Dot, v.Magnitude, ...): build the patched "
+          "runtime with `python deobf/build_luau.py`", file=sys.stderr)
+    os.makedirs(BIN, exist_ok=True)
+    zpath = os.path.join(BIN, "luau.zip")
+    urllib.request.urlretrieve(LUAU_URL, zpath)
+    with zipfile.ZipFile(zpath) as z:
+        for name in ("luau.exe", "luau-ast.exe"):
+            z.extract(name, BIN)
+    os.remove(zpath)
+    return local
 
 def luau_ast():
     """Path of luau-ast (prints a file's AST as JSON; decode it as latin-1)."""
-    name = "luau-ast.exe" if os.name == "nt" else "luau-ast"
-    found = _find_luau_bin(name)
-    if found:
-        return found
-    raise FileNotFoundError("luau-ast not found offline. Checked " + BIN +
-                            ", LUAU_AST_BIN, PATH and the vendored 2zvh platform bin.")
+    return os.path.join(BIN, "luau-ast.exe" if os.name == "nt" else "luau-ast")
 
 def long_string(s):
     level = 0

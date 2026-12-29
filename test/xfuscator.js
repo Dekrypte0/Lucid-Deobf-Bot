@@ -290,7 +290,7 @@ await check('.obf slash: status-first, card delivered, paste carries the Xfuscat
   assert.deepEqual(seq, ['deferReply', 'editReply', 'editReply', 'followUp'], `unexpected order: ${seq.join(' → ')}`);
   assert.ok(obfCalls.some((c) => c.includes('obfuscating Your Code') && c.includes('Xfuscator (v2.1)')), 'status must announce the Xfuscator build');
   const fu = obfCalls.find((c) => c.startsWith('followUp:'));
-  assert.ok(fu && fu.includes('Xfuscator complete'), `result card must announce completion: ${fu}`);
+  assert.ok(fu && fu.includes('Xfuscator Complete'), `result card must announce completion: ${fu}`);
   assert.ok(obfPastes.length >= 1, 'paste upload must happen');
   const text = obfPastes[0].content || obfPastes[0].text || '';
   assert.ok(text.startsWith(`${xfuscatorHeader('v2.1')}\n`), `paste must open with the exact Xfuscator header, got: ${JSON.stringify(text.slice(0, 100))}`);
@@ -320,7 +320,7 @@ await check('.obf prefix: explicit version arg wins, unknown version gets an err
   ctx.args = ['v1'];
   await obf.run(ctx);
   assert.ok(obfCalls.some((c) => c.includes('Xfuscator (v1)')), 'v1 arg must select build v1');
-  assert.ok(obfCalls.some((c) => c.startsWith('msg.reply:') && c.includes('Xfuscator complete')), 'card must be delivered as a reply');
+  assert.ok(obfCalls.some((c) => c.startsWith('msg.reply:') && /Xfuscator complete/i.test(c)), 'card must be delivered as a reply');
 
   obfCalls.length = 0;
   const message2 = {
