@@ -13,7 +13,8 @@
  *
  * No vm2 / isolated-vm (both have public sandbox-escape CVEs in 2026).
  */
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import path from 'node:path';
 import { logger } from './logger.js';
 
 const ENV_ALLOWLIST = new Set([
@@ -33,7 +34,25 @@ const ENV_DENYLIST = new Set([
   'NPM_TOKEN', 'NODE_AUTH_TOKEN', 'npm_token', 'BOT_TOKEN',
 ]);
 
-export function buildSandboxEnv() {
+// Extra vars internal adapters may inject (e.g. PYTHON_BIN, DEVIRT_* tuning).
+// Deliberately narrow: arbitrary parent environment never leaks through.
+const EXTRA_ENV_KEY_RE = /^(?:PYTHON_BIN|PYTHONPATH|DEOB_[A-Z0-9_]+|DEVIRT_[A-Z0-9_]+|LUCID_[A-Z0-9_]+)$/;
+
+function safeExtraEnv(extra) {
+  const out = {};
+  if (!extra || typeof extra !== 'object') return out;
+  for (const [key, raw] of Object.entries(extra)) {
+    if (!EXTRA_ENV_KEY_RE.test(key)) continue;
+    if (ENV_DENYLIST.has(key)) continue;
+    if (/(?:^|_)(TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|PRIVATE_KEY)(?:$|_)/i.test(key)) continue;
+    if (typeof raw !== 'string' || !raw.length) continue;
+    if (/[\x00\r\n]/.test(raw)) continue;
+    out[key] = raw;
+  }
+  return out;
+}
+
+export function buildSandboxEnv(extraEnv = null, prependPath = null) {
   const out = {};
   const parent = process.env;
   for (const key of ENV_ALLOWLIST) {
@@ -46,6 +65,17 @@ export function buildSandboxEnv() {
   out.PYTHONUTF8 = '1';
   out.PYTHONIOENCODING = 'utf-8';
   out.PYTHONUNBUFFERED = '1';
+  // Extra dirs (vendored runtimes) must be visible before the host PATH. The
+  // child inherits only the sanitized PATH, so nothing secret is exposed.
+  if (prependPath) {
+    const dirs = (Array.isArray(prependPath) ? prependPath : [prependPath])
+      .filter((d) => typeof d === 'string' && d.length && !/[\x00\r\n]/.test(d));
+    if (dirs.length) {
+      const base = out.PATH || (process.platform === 'win32' ? out.Path : '') || '';
+      out.PATH = [...dirs, ...(base ? [base] : [])].join(path.delimiter);
+    }
+  }
+  Object.assign(out, safeExtraEnv(extraEnv));
   for (const key of Object.keys(out)) {
     if (ENV_DENYLIST.has(key)) { delete out[key]; continue; }
     if (/(?:^|_)(TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|PRIVATE_KEY)(?:$|_)/i.test(key)) delete out[key];
@@ -67,10 +97,23 @@ export function validateArgs(args) {
 
 const activeChildren = new Set();
 
-function reapChildren() {
-  for (const child of activeChildren) {
-    try { child.kill('SIGKILL'); } catch { /* already dead */ }
+function killTree(child, signal = 'SIGKILL') {
+  if (!child) return;
+  // Windows: child.kill() leaves grandchildren (Python lifters, luau harnesses)
+  // alive. taskkill /T walks the whole process tree before the parent dies.
+  if (process.platform === 'win32' && child.pid) {
+    try {
+      spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], {
+        stdio: 'ignore', windowsHide: true, timeout: 5000,
+      });
+      return;
+    } catch { /* fall through to child.kill */ }
   }
+  try { child.kill(signal); } catch { /* already dead */ }
+}
+
+function reapChildren() {
+  for (const child of activeChildren) killTree(child, 'SIGKILL');
   activeChildren.clear();
 }
 process.once('exit', reapChildren);
@@ -85,10 +128,17 @@ process.once('SIGTERM', () => termHandler('SIGTERM'));
  * Spawn a process with all hardening applied.
  * Resolves { code, stdout, stderr, killed, pid }.
  */
-export function spawnHardened(binaryPath, args, { cwd, timeoutMs = 120_000, maxBuffer = 32 * 1024 * 1024, label = 'proc', killSignal = 'SIGKILL', input } = {}) {
+export function spawnHardened(binaryPath, args, {
+  cwd, timeoutMs = 120_000, maxBuffer = 32 * 1024 * 1024, label = 'proc',
+  killSignal = 'SIGKILL', input, extraEnv = null, prependPath = null,
+  signal = null,
+} = {}) {
   const safeArgs = validateArgs(args);
-  const env = buildSandboxEnv();
+  const env = buildSandboxEnv(extraEnv, prependPath);
   const wantsStdin = input !== undefined && input !== null;
+  if (signal && signal.aborted) {
+    return Promise.resolve({ code: 124, stdout: '', stderr: 'aborted before spawn', killed: true, pid: null });
+  }
   return new Promise((resolve) => {
     let child;
     try {
@@ -119,6 +169,12 @@ export function spawnHardened(binaryPath, args, { cwd, timeoutMs = 120_000, maxB
     let stderrBytes = 0;
     let killed = false;
     let settled = false;
+    const onAbort = () => {
+      if (settled) return;
+      killed = true;
+      killTree(child, killSignal);
+    };
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
     const timer = setTimeout(() => {
       killed = true;
       // v2.11.0 (Biggest Scan exploit): graceful-first kill. The jailed workers
@@ -127,14 +183,20 @@ export function spawnHardened(binaryPath, args, { cwd, timeoutMs = 120_000, maxB
       // SIGKILL-first lost every timed-out run's pool — e.g. MoonSec V3 escrow
       // spins after budget exhaustion and died with zero strings despite
       // having decrypted 145 of them. SIGTERM → 1.5s grace → killSignal.
-      try { child.kill('SIGTERM'); } catch { /* already dead */ }
+      if (process.platform === 'win32') {
+        // No SIGTERM semantics on Windows: terminate the whole tree now so
+        // Python/luau grandchildren cannot outlive the job.
+        killTree(child, killSignal);
+        return;
+      }
+      killTree(child, 'SIGTERM');
       // hard backstop if the process ignores the graceful signal
-      setTimeout(() => { try { child.kill(killSignal); } catch { /* dead */ } }, 1_500).unref();
+      setTimeout(() => killTree(child, killSignal), 1_500).unref();
     }, Math.max(1000, timeoutMs));
 
     child.stdout.on('data', (chunk) => {
       if (stdoutBytes < maxBuffer) { stdoutChunks.push(chunk); stdoutBytes += chunk.length; }
-      else if (!killed) { killed = true; try { child.kill('SIGKILL'); } catch { /* ignore */ } }
+      else if (!killed) { killed = true; killTree(child, 'SIGKILL'); }
     });
     child.stderr.on('data', (chunk) => {
       if (stderrBytes < maxBuffer) { stderrChunks.push(chunk); stderrBytes += chunk.length; }
@@ -143,6 +205,7 @@ export function spawnHardened(binaryPath, args, { cwd, timeoutMs = 120_000, maxB
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      if (signal) signal.removeEventListener('abort', onAbort);
       activeChildren.delete(child);
       resolve({
         code: typeof code === 'number' ? code : (killed ? 124 : 1),

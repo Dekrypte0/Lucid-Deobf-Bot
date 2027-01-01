@@ -67,10 +67,13 @@ function beautifyLua(src) {
       continue;
     }
     const stripped = stripLuaStrings(line);
-    if (/^\s*(end|until|\)|\}|\])\b/.test(stripped)) depth = Math.max(0, depth - 1);
+    const closesFirst = /^\s*(end|until|\)|\}|\])\b/.test(stripped);
+    const midBlock = /^\s*(?:else|elseif)\b/.test(stripped);
+    if (closesFirst || midBlock) depth = Math.max(0, depth - 1);
     out.push('  '.repeat(depth) + line.replace(/^\s+/, ''));
     const openers = stripped.match(/\b(?:then|do|repeat)\b/g) || [];
-    const trailingFn = /function\b[^end]*$/.test(stripped);
+    const trailingFn = /\bfunction\b(?:(?!\bend\b).)*$/.test(stripped);
+    if (midBlock && /^\s*else\b/.test(stripped)) openers.push('else');
     const net = openers.length + (trailingFn ? 1 : 0)
       + (stripped.match(/\{/g) || []).length - (stripped.match(/\}/g) || []).length
       + (stripped.match(/\(/g) || []).length - (stripped.match(/\)/g) || []).length;

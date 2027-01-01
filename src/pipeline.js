@@ -26,7 +26,7 @@ import { detectLeakD, deobfuscateLeakD } from './leakd.js';
 import { hasLuraph143, deobfuscateLuraph143 } from './luraph143.js';
 import { hasLuraph14x, deobfuscateLuraph14x } from './luraph14x.js';
 import { verifyCode, verifyCodeDeep } from './validate.js';
-import { looksLikeLuraph152 } from './luraph152-ext.js';
+import { looksLikeLuraph152, probeLuraph152 } from './luraph152-ext.js';
 import { onyxRecovery } from './onyx-decode.js';
 import { prometheusDeepPass } from './prometheus-deep.js';
 import { transformLuauToLua, repairInvalidEscapes } from './luau-shim.js';
@@ -71,6 +71,9 @@ import {
   hasAeroLuraphCompat, deobfuscateAeroLuraphCompat,
   isTrivialPrintOnly, luaSubstance,
 } from './aero-lanes.js';
+// v2.44.0 — vendored rex Luraph v15 engine (offline trace + constant decode),
+// used as the full-lift fallback when the primary Luraph lanes miss/mis-lift.
+import { hasRexDeob, deobfuscateRexDeob, rexDetectLuraph } from './rex-deob.js';
 
 function utf8OrLatin1(buf) {
   if (!Buffer.isBuffer(buf)) return String(buf ?? '');
@@ -236,7 +239,14 @@ export const BYPASSX_HEADER = LUCID_HEADER;
 async function finalizeOutput(best) {
   if (best.binaryOutput || !best.code || !best.code.trim()) return best;
   const lang = best.lang === 'python' ? 'python' : best.lang === 'js' ? 'js' : 'lua';
-  if (lang !== 'python') {
+  if (lang !== 'python' && best.preserveLift) {
+    // v2.44.0 — raw engine lifts (Aero compat/logger, lord, rex) are already
+    // formatted and semantically verified by their engine. The polish chain,
+    // re-indenter and renamer are destructive on clean lifts (e.g. SCCP drops
+    // real constant initialisers like `local n = 1006427284`); keep the lift
+    // byte-faithful and only re-score readability.
+    try { best.readability = readabilityScore(best.code, lang); } catch { /* advisory */ }
+  } else if (lang !== 'python') {
     // v2.38.0 engine-core 0.14.0 — the 100x polish chain, fused from 2026
     // research (zerotistic CFF removal, caomod2077 Luraph-v15 SCCP + trap
     // neutralization): cycle reconstruction for while-true dispatchers, then
@@ -340,19 +350,22 @@ function augmentIteration(r, i, bytesIn, layerStack) {
   if (!r.binaryOutput && lang !== 'python' && r.code && r.code.trim()) {
     // Readability engine — every internal pass is verify-gated; the outer
     // gate re-verifies the combined result and reverts on any regression.
-    try {
-      const mk = lang === 'js' ? makeReadableJs : makeReadableLua;
-      const readable = mk(r.code);
-      if (readable.code !== r.code && readable.passes.length) {
-        const v = verifyCode(readable.code, { lang, filename: r.codeName || 'readable.lua' });
-        if ((VERIFY_RANK[v.status] ?? 1) >= (VERIFY_RANK[r.verification?.status] ?? 1)) {
-          r.code = readable.code;
-          r.recoveredSize = Buffer.byteLength(readable.code, 'utf8');
-          r.verification = v;
-          r.stages.push({ name: i > 1 ? `L${i}:readability` : 'readability', detail: readable.passes.join(', ') });
+    // Raw engine lifts (`preserveLift`) skip the rewriter to stay byte-faithful.
+    if (!r.preserveLift) {
+      try {
+        const mk = lang === 'js' ? makeReadableJs : makeReadableLua;
+        const readable = mk(r.code);
+        if (readable.code !== r.code && readable.passes.length) {
+          const v = verifyCode(readable.code, { lang, filename: r.codeName || 'readable.lua' });
+          if ((VERIFY_RANK[v.status] ?? 1) >= (VERIFY_RANK[r.verification?.status] ?? 1)) {
+            r.code = readable.code;
+            r.recoveredSize = Buffer.byteLength(readable.code, 'utf8');
+            r.verification = v;
+            r.stages.push({ name: i > 1 ? `L${i}:readability` : 'readability', detail: readable.passes.join(', ') });
+          }
         }
-      }
-    } catch { /* readability never fails a job */ }
+      } catch { /* readability never fails a job */ }
+    }
     try { r.readability = readabilityScore(r.code, lang); } catch { /* advisory */ }
     try { res = residualObfuscation(r.code, lang); } catch { res = null; }
   }
@@ -642,12 +655,65 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
       //     shadow a substantive lift from another engine.
       const isLuraphFamily = detected.id === 'luraph' || detected.id === 'tokrascript';
       const luraphVersion = String(detected.version || '');
+      const luraphV15 = /^v?15(?:\.|$)/.test(luraphVersion);
+      const luraph152Shape = isLuraphFamily && looksLikeLuraph152(utf8OrLatin1(working));
+      let luraph152Tried = false;
       let aeroPartial = null;
+      let compatRejected = false;
+      // v2.44.0 — Luraph v15.2 dedicated pipeline FIRST: the vendored wadaw
+      // engine (vendor/luraph152) instruments the build's own VM inside the
+      // envlog Luau host and recovers full source behind a behavioral
+      // trace-match gate (print/return equivalence). Runs only when the
+      // platform host binary is present; a miss falls through to the other
+      // Luraph routes unchanged. Dynamic trace only — never `--static`.
+      if (luraph152Shape) {
+        const probe152 = probeLuraph152();
+        if (probe152.available) {
+          luraph152Tried = true;
+          stage('luraph152', 'vendored v15.2 pipeline — dynamic VM trace recovery + trace-match gate');
+          let cand152 = null;
+          try {
+            const { runLuraph152 } = await import('./luraph152-ext.js');
+            cand152 = await runLuraph152(utf8OrLatin1(working), {
+              timeoutMs: Math.min(CONFIG.engineTimeoutMs, 120_000),
+              version: luraphVersion || 'v15.2',
+            });
+          } catch (e) {
+            stage('luraph152:miss', String(e?.message || e).slice(0, 140));
+          }
+          if (cand152 && cand152.code) {
+            stage('luraph152:hit', `${cand152.code.length} bytes — ${cand152.how}`);
+            return {
+              ok: true,
+              preserveLift: true,
+              code: cand152.code,
+              binaryOutput: false,
+              outputBuffer: null,
+              codeName: 'recovered.lua',
+              detected, stages, durationMs: Date.now() - t0, lang,
+              verification: cand152.verification,
+              originalSize: buffer.length,
+              recoveredSize: cand152.code.length,
+              how: cand152.how,
+              partialNote: `Luraph ${luraphVersion || 'v15.2'}: **full source recovered** by the vendored v15.2 pipeline — the payload VM ran instrumented inside the offline Luau host and the recorded trace was lifted back to real source. Behavioral check: the recovered source was re-executed in the same host and reproduced the original's print arguments and return values exactly.${cand152.report && cand152.report.steps ? ` Trace: ${cand152.report.steps} instructions, ${cand152.report.functions} functions recovered.` : ''}`,
+              engine: await engine.probe(),
+            };
+          }
+          stage('luraph152:miss', 'v15.2 pipeline did not pass the trace-match gate — falling through to the other Luraph routes');
+        }
+      }
       if (isLuraphFamily) {
+        const COMPAT_GRACE_MS = 12_000;
+        const compatAbort = new AbortController();
+        const loggerAbort = new AbortController();
         const compatTask = (/^v?15\.1(?:\.|$)/.test(luraphVersion) && hasAeroLuraphCompat())
           ? (async () => {
             stage('aero-luraph-compat', 'Aero Luraph v15.1 compat engine — gate-1 complete-lift candidate');
-            const comp = await deobfuscateAeroLuraphCompat(utf8OrLatin1(working), { filename, timeoutMs: Math.min(CONFIG.engineTimeoutMs, 90_000) });
+            const comp = await deobfuscateAeroLuraphCompat(utf8OrLatin1(working), {
+              filename,
+              timeoutMs: Math.min(CONFIG.engineTimeoutMs, 45_000),
+              signal: compatAbort.signal,
+            });
             if (comp && comp.ok && comp.code) {
               stage('aero-luraph-compat:hit', `${comp.code.length} bytes — ${comp.how}`);
             } else {
@@ -659,7 +725,11 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
         const loggerTask = hasAeroLuraphLogger()
           ? (async () => {
             stage('aero-luraph-logger', 'Luraph-Logger V2 — full devirt + fast trace backup');
-            const lg = await deobfuscateAeroLuraphLogger(utf8OrLatin1(working), { filename, timeoutMs: Math.min(CONFIG.engineTimeoutMs, 120_000) });
+            const lg = await deobfuscateAeroLuraphLogger(utf8OrLatin1(working), {
+              filename,
+              timeoutMs: Math.min(CONFIG.engineTimeoutMs, 120_000),
+              signal: loggerAbort.signal,
+            });
             if (lg && lg.ok && lg.code) {
               if (lg.meta?.mode === 'full') stage('aero-luraph-logger:hit', `${lg.code.length} bytes — ${lg.how}`);
               else stage('aero-luraph-logger:partial', `${lg.code.length} bytes — ${lg.how}`);
@@ -669,10 +739,46 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
             return lg;
           })()
           : Promise.resolve(null);
-        const [comp, lg] = await Promise.all([compatTask, loggerTask]);
+        // Both lanes start together, but a slow compat run no longer blocks a
+        // ready logger result forever: once the logger settles, compat gets a
+        // short grace window for its fast gate-1 hits (~8-10 s on real
+        // samples) before it is aborted. A logger full lift aborts compat at
+        // once; a substantive compat hit aborts the logger.
+        let comp = null;
+        let lg = null;
+        let compatSettled = false;
+        let loggerSettled = false;
+        const settleCompat = compatTask.then((r) => { compatSettled = true; comp = r; return r; });
+        const settleLogger = loggerTask.then((r) => { loggerSettled = true; lg = r; return r; });
+        await Promise.race([settleCompat, settleLogger]);
+        if (!loggerSettled) {
+          if (comp && comp.ok && comp.code) {
+            loggerAbort.abort();
+            await settleLogger;
+          } else {
+            await settleLogger;
+          }
+        } else if (!compatSettled) {
+          if (lg && lg.ok && lg.meta?.mode === 'full') {
+            compatAbort.abort();
+            await settleCompat;
+          } else {
+            let graceTimer = null;
+            const withinGrace = await Promise.race([
+              settleCompat.then(() => true),
+              new Promise((resolve) => { graceTimer = setTimeout(() => resolve(false), COMPAT_GRACE_MS); graceTimer.unref?.(); }),
+            ]);
+            if (graceTimer) clearTimeout(graceTimer);
+            if (!withinGrace) {
+              compatAbort.abort();
+              await settleCompat;
+            }
+          }
+        }
         if (comp && comp.ok && comp.code) {
           return {
             ok: true,
+            preserveLift: true,
             code: comp.code,
             binaryOutput: false,
             outputBuffer: null,
@@ -685,10 +791,12 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
             engine: await engine.probe(),
           };
         }
+        if (/^v?15\.1(?:\.|$)/.test(luraphVersion) && hasAeroLuraphCompat()) compatRejected = true;
         if (lg && lg.ok && lg.code) {
           if (lg.meta?.mode === 'full') {
             return {
               ok: true,
+              preserveLift: true,
               code: lg.code,
               binaryOutput: false,
               outputBuffer: null,
@@ -704,47 +812,111 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
           aeroPartial = lg;
         }
       }
+      // v2.44.0 — rex Luraph v15 engine (vendored rex-deob): the full-lift
+      // fallback when the primary Luraph lanes miss or collapse to the known
+      // single-print mis-lift. Bounded by a hard wall clock (the Python lifter
+      // can spin forever on hard builds); raw output stays byte-faithful.
+      let rexTried = false;
+      const tryRex = async (timeoutMs) => {
+        if (rexTried || !isLuraphFamily || !hasRexDeob()) return null;
+        if (/^v?14(?:\.|$)/.test(luraphVersion) && !luraphV15) return null; // rex plugin is v15-only
+        if (luraph152Shape) {
+          // v15.2 has its own route below; rex's v15 lifter is weaker there.
+          return null;
+        }
+        const det = rexDetectLuraph(utf8OrLatin1(working));
+        if (!det) return null;
+        if (det.plugin === 'luarmor_client') {
+          stage('rex-deob:skip', 'Luarmor whitelist client — rex devirtualization not applicable');
+          rexTried = true;
+          return null;
+        }
+        const forcePlugin = det.plugin !== 'luraph_v15' && luraphV15;
+        if (det.plugin !== 'luraph_v15' && !forcePlugin) return null;
+        rexTried = true;
+        stage('rex-deob', `rex Luraph v15 engine — offline runtime trace + constant decode (${det.plugin}${forcePlugin ? ' → luraph_v15' : ''}, ${Math.round(det.confidence * 100)}%)`);
+        const rex = await deobfuscateRexDeob(utf8OrLatin1(working), {
+          filename,
+          timeoutMs,
+          version: luraphVersion || null,
+          forcePlugin,
+        });
+        if (rex && rex.ok && rex.code) {
+          stage('rex-deob:hit', `${rex.code.length} bytes — ${rex.how}`);
+          return rex;
+        }
+        stage('rex-deob:miss', String(rex?.error || 'no result').slice(0, 220));
+        return null;
+      };
+      const rexPreferable = (rex) => {
+        if (!aeroPartial || !aeroPartial.code) return true;
+        const pl = luaSubstance(aeroPartial.code).lineCount;
+        const rl = luaSubstance(rex.code).lineCount;
+        if (isTrivialPrintOnly(rex.code)) return rex.meta?.partial === false && pl <= Math.max(1, rl);
+        if (rex.meta?.partial === false) return true;
+        return rl >= pl;
+      };
+      const rexResult = async (rex) => {
+        stage('rex-deob:adopt', `${rex.code.length} bytes — ${rex.how}`);
+        return {
+          ok: true,
+          preserveLift: true,
+          code: rex.code,
+          binaryOutput: false,
+          outputBuffer: null,
+          codeName: 'deobfuscated.lua',
+          detected, stages, durationMs: Date.now() - t0, lang,
+          verification: rex.verification,
+          originalSize: buffer.length,
+          recoveredSize: rex.code.length,
+          how: rex.how,
+          ...(rex.meta?.partial ? {
+            partialNote: rex.meta.partialNote
+              || 'Partial lift — the rex engine could not verify every VM block; this is not a complete devirtualization.',
+          } : {}),
+          engine: await engine.probe(),
+        };
+      };
+      const aeroPartialResult = async () => {
+        stage('aero-luraph-logger:fallback', `${aeroPartial.code.length} bytes — ${aeroPartial.how}`);
+        return {
+          ok: true,
+          preserveLift: true,
+          code: aeroPartial.code,
+          binaryOutput: false,
+          outputBuffer: null,
+          codeName: 'deobfuscated.luau',
+          detected, stages, durationMs: Date.now() - t0, lang,
+          verification: aeroPartial.verification,
+          originalSize: buffer.length,
+          recoveredSize: aeroPartial.code.length,
+          how: aeroPartial.how,
+          partialNote: aeroPartial.meta?.partialNote || 'Partial behaviour-trace reconstruction (executed statements only) — not a full devirtualization.',
+          engine: await engine.probe(),
+        };
+      };
       // v2.39.0 — Luraph 14.x–15.2 dedicated engine (vendor/luraph-lord): runs
       // the build in a fake Roblox environment inside the real Luau VM, captures
       // the Luraph VM's functions, statically lifts them to readable Luau. This
       // is the PRIMARY Luraph route (covers v14.1–v15.2 incl. the 14.1–14.5 gap
       // the vendored toolchain never spanned); older/unknown versions fall
       // through to the standard chain on an honest miss.
-      if ((detected.id === 'luraph' || detected.id === 'tokrascript') && hasLuraphLord()
-        && luraphLordSupported(detected.version)) {
+      if (isLuraphFamily && hasLuraphLord() && luraphLordSupported(detected.version)) {
         stage('luraph-lord', `Nexus 14.x–15.2 engine — fake Roblox env + VM capture + static lift (${detected.version || 'auto'})`);
-        const lord = await deobfuscateLuraphLord(utf8OrLatin1(working), { filename, timeoutMs: Math.min(CONFIG.engineTimeoutMs, 420_000), version: detected.version });
-        if (lord && lord.ok && lord.code) {
-          if (lord.meta?.trace) {
-            stage('luraph-lord:trace', 'lift declined by the tool — behaviour trace produced (kept as fallback artifact)');
-          } else {
-            // A known mis-lift shape is a single `print("literal")` statement.
-            // When the lord lift collapses to that while the Aero logger's fast
-            // trace recovered more substantive code (e.g. hybrid v15.1 builds),
-            // deliver the honestly-labelled partial trace instead.
-            const lordLines = luaSubstance(lord.code).lineCount;
-            const partialLines = aeroPartial ? luaSubstance(aeroPartial.code).lineCount : 0;
-            if (aeroPartial && isTrivialPrintOnly(lord.code) && partialLines > Math.max(1, lordLines)) {
-              stage('luraph-lord:trivial', `single-print lift rejected (${lordLines} statement${lordLines === 1 ? '' : 's'}) — using Aero logger partial trace instead`);
-              stage('aero-luraph-logger:fallback', `${aeroPartial.code.length} bytes — ${aeroPartial.how}`);
-              return {
-                ok: true,
-                code: aeroPartial.code,
-                binaryOutput: false,
-                outputBuffer: null,
-                codeName: 'deobfuscated.luau',
-                detected, stages, durationMs: Date.now() - t0, lang,
-                verification: aeroPartial.verification,
-                originalSize: buffer.length,
-                recoveredSize: aeroPartial.code.length,
-                how: aeroPartial.how,
-                partialNote: aeroPartial.meta?.partialNote || 'Partial behaviour-trace reconstruction (executed statements only) — not a full devirtualization.',
-                engine: await engine.probe(),
-              };
-            }
+        // When the v15.1 compat lane already rejected this build and an honest
+        // Aero partial trace is in hand, cap the lord attempt so a stuck
+        // lift_program cannot hold the job for the whole engine budget.
+        const lordTimeout = (compatRejected && aeroPartial && luraphV15)
+          ? Math.min(CONFIG.engineTimeoutMs, 90_000)
+          : Math.min(CONFIG.engineTimeoutMs, 420_000);
+        const lord = await deobfuscateLuraphLord(utf8OrLatin1(working), { filename, timeoutMs: lordTimeout, version: detected.version });
+        if (lord && lord.ok && lord.code && !lord.meta?.trace) {
+          const lordLines = luaSubstance(lord.code).lineCount;
+          if (!isTrivialPrintOnly(lord.code)) {
             stage('luraph-lord:hit', `${lord.code.length} bytes — ${lord.how}`);
             return {
               ok: true,
+              preserveLift: true,
               code: lord.code,
               binaryOutput: false,
               outputBuffer: null,
@@ -761,9 +933,67 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
               engine: await engine.probe(),
             };
           }
+          // A known mis-lift shape is a single `print("literal")` statement.
+          const partialLines = aeroPartial ? luaSubstance(aeroPartial.code).lineCount : 0;
+          // Hybrid v15.1: the compat lane already rejected this exact
+          // single-print collapse and the Aero trace has more substance than
+          // the mis-lift. rex runs the same v15 static lifter on the same
+          // shape and burns ~30s to reject it too, so deliver the honest
+          // trace partial directly.
+          const hybridTraceBetter = compatRejected && /^v?15\.1(?:\.|$)/.test(luraphVersion)
+            && aeroPartial && partialLines > Math.max(1, lordLines);
+          if (hybridTraceBetter) {
+            stage('rex-deob:skip', 'hybrid v15.1: compat rejected the single-print collapse, Aero trace has more substance — skipping rex');
+          } else {
+            const rex = await tryRex(Math.min(60_000, Math.max(30_000, CONFIG.engineTimeoutMs - (Date.now() - t0))));
+            if (rex && rexPreferable(rex)) return await rexResult(rex);
+          }
+          if (aeroPartial && partialLines > Math.max(1, lordLines)) {
+            stage('luraph-lord:trivial', `single-print lift rejected (${lordLines} statement${lordLines === 1 ? '' : 's'}) — using Aero logger partial trace instead`);
+            return await aeroPartialResult();
+          }
+          stage('luraph-lord:hit', `${lord.code.length} bytes — ${lord.how}`);
+          return {
+            ok: true,
+            preserveLift: true,
+            code: lord.code,
+            binaryOutput: false,
+            outputBuffer: null,
+            codeName: 'deobfuscated.luau',
+            detected, stages, durationMs: Date.now() - t0, lang,
+            verification: lord.verification,
+            originalSize: buffer.length,
+            recoveredSize: lord.code.length,
+            how: lord.how,
+            ...(lord.meta?.partial ? {
+              partialNote: lord.meta.partialNote
+                || 'Partial lift — the lord engine could not lift every VM block; this is not a complete devirtualization.',
+            } : {}),
+            engine: await engine.probe(),
+          };
+        }
+        if (lord && lord.ok && lord.code && lord.meta?.trace) {
+          stage('luraph-lord:trace', 'lift declined by the tool — behaviour trace produced (kept as fallback artifact)');
         } else {
           stage('luraph-lord:miss', String(lord?.error || 'no result').slice(0, 200));
         }
+      }
+      // rex fallback: only reached when no complete primary lift was delivered.
+      if (isLuraphFamily) {
+        const rexTimeout = Math.min(CONFIG.engineTimeoutMs, aeroPartial ? 45_000 : 120_000);
+        const rex = await tryRex(rexTimeout);
+        if (rex) {
+          if (rexPreferable(rex)) return await rexResult(rex);
+          const rexLines = luaSubstance(rex.code).lineCount;
+          const partialLines = aeroPartial ? luaSubstance(aeroPartial.code).lineCount : 0;
+          stage('rex-deob:superseded', `Aero logger partial has more substance (${partialLines} > ${rexLines} lines)`);
+        }
+      }
+      // If we already hold an honest verified Aero partial trace for a v15
+      // build and every full Luraph lift missed, deliver it now instead of
+      // spending minutes in generic tiers that cannot lift Luraph VM bytecode.
+      if (isLuraphFamily && luraphV15 && !luraph152Shape && aeroPartial && aeroPartial.code) {
+        return await aeroPartialResult();
       }
       // v2.34.0 "100x" r2: CFF deflattener — dissolve the `repeat const U=v`
       // state machine statically (concrete partial evaluation). Exposes the
@@ -980,6 +1210,7 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
           return {
             ok: true,
             isFallback: true,
+            preserveLift: true,
             code: aeroPartial.code,
             binaryOutput: false,
             outputBuffer: null,
@@ -1128,6 +1359,7 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
       // inventory — that is full source recovery, the real devirtualization.
       let luraphNote = null;
       let chunkVerifyOverride = null;
+      let intermediateCapturedLayer = false;
       // tokrascript is the Luraph v14 numeric preset — the full Luraph devirt
       // chain (chunk capture → v15 ext → v10-14 state-devirt → trace sweep →
       // payload inventory) applies verbatim; only the id differs.
@@ -1187,7 +1419,7 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
             // inside luau-envlog and recovers FULL source with behavioral
             // validation (print/return equivalence). Dynamic trace only — the
             // engine's static mode is never engaged (no static peel).
-            if (looksLikeLuraph152(utf8OrLatin1(working))) {
+            if (!luraph152Tried && looksLikeLuraph152(utf8OrLatin1(working))) {
               stage('luraph152:attempt', 'vendored v15.2 pipeline (dynamic trace recovery)');
               let cand152 = null;
               try {
@@ -1201,17 +1433,17 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
               }
               if (cand152) {
                 stage('luraph152:hit', cand152.how);
-                const post = postprocessFile('recovered.lua', Buffer.from(cand152.code, 'utf8'));
                 return {
                   ok: true,
-                  code: post.data.toString('utf8'),
+                  preserveLift: true,
+                  code: cand152.code,
                   binaryOutput: false,
                   outputBuffer: null,
                   codeName: 'recovered.lua',
                   detected, stages, durationMs: Date.now() - t0, lang,
                   verification: cand152.verification,
                   originalSize: buffer.length,
-                  recoveredSize: post.data.length,
+                  recoveredSize: cand152.code.length,
                   how: cand152.how,
                   partialNote: `Luraph ${verStr || 'v15.2'}: **full source recovered** by the vendored v15.2 pipeline — the payload VM ran instrumented inside the offline Luau host and the recorded trace was lifted back to real source. Behavioral check: the recovered source was re-executed in the same host and reproduced the original's print arguments and return values exactly.${cand152.report && cand152.report.steps ? ` Trace: ${cand152.report.steps} instructions, ${cand152.report.functions} functions recovered.` : ''}`,
                   engine: await engine.probe(),
@@ -1237,18 +1469,18 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
             }
             if (ext) {
               stage('luraph15:ext', ext.how);
-              const post = postprocessFile('recovered.lua', Buffer.from(ext.code, 'utf8'));
               const tracePhase = ext.phase === 'trace';
               return {
                 ok: true,
-                code: post.data.toString('utf8'),
+                preserveLift: true,
+                code: ext.code,
                 binaryOutput: false,
                 outputBuffer: null,
                 codeName: 'recovered.lua',
                 detected, stages, durationMs: Date.now() - t0, lang,
                 verification: ext.verification,
                 originalSize: buffer.length,
-                recoveredSize: post.data.length,
+                recoveredSize: ext.code.length,
                 how: tracePhase
                   ? 'Luraph v15 devirtualization (vendored engine, behaviour-trace recovery)'
                   : 'Luraph v15 devirtualization (vendored CFG+SSA full-source lift)',
@@ -1293,11 +1525,19 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
           }
           const art = h ? pickChunkArtifact(h) : null;
           if (art) {
-            stage('luraph15:chunk-capture', `${art.kind} captured at load() — complete recovery`);
+            const innerObs = art.kind === 'source' && art.lang !== 'js' ? obfuscatedCapturedChunk(art.code) : null;
+            if (innerObs) {
+              stage('luraph15:chunk-capture', `intermediate layer captured at load() — still obfuscated (${innerObs.family}, ${innerObs.confidence}%)`);
+            } else {
+              stage('luraph15:chunk-capture', `${art.kind} captured at load() — complete recovery`);
+            }
             if (art.kind === 'source') {
               data = Buffer.from(art.code, 'utf8');
               chunkVerifyOverride = verifyCode(art.code, { lang: art.lang === 'js' ? 'js' : 'lua', filename: 'recovered.lua' });
-              luraphNote = `Luraph ${verStr || 'v15.x'} devirtualization: **full source recovered** — the loader decrypted its payload inside the jailed VM and handed it to load()/loadstring(). The code below is the complete original script${art.lang === 'luau' ? ' (Luau syntax normalized)' : ''}; ${h.strings.length} pool strings were also decrypted.`;
+              intermediateCapturedLayer = Boolean(innerObs);
+              luraphNote = innerObs
+                ? `Luraph ${verStr || 'v15.x'}: **intermediate obfuscated layer only** — the code below is the inner payload the outer loader decrypted and handed to load(), and it is still obfuscated (${innerObs.family} shape, ${innerObs.confidence}% residual${innerObs.signals.length ? `: ${innerObs.signals.join('; ')}` : ''}). This is not the original source; the inner layer still needs its own devirtualization.`
+                : `Luraph ${verStr || 'v15.x'} devirtualization: **full source recovered** — the loader decrypted its payload inside the jailed VM and handed it to load()/loadstring(). The code below is the complete original script${art.lang === 'luau' ? ' (Luau syntax normalized)' : ''}; ${h.strings.length} pool strings were also decrypted.`;
             } else {
               const buf = Buffer.from(art.text, 'latin1');
               return {
@@ -1484,6 +1724,7 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
 
       return {
         ok: true,
+        ...(intermediateCapturedLayer ? { preserveLift: true } : {}),
         isFallback: Boolean(!chunkVerifyOverride && luraphNote && looksLikeLuraphInventory(data.toString('utf8'))),
         code: binaryOutput ? '' : data.toString('utf8'),
         binaryOutput,
@@ -1576,6 +1817,24 @@ function isEnvProbeChunk(code) {
   const s = (code || '').replace(/^\s*--[^\n]*\n?/gm, '').trim();
   if (s.length > 300) return false;
   return /^return\b/.test(s) && /\bgetfenv\b|\bgetgenv\b|\bgetrenv\b|\b_ENV\b/.test(s);
+}
+
+/** A captured load()-chunk can itself be the next obfuscated layer (nested
+ *  loaders: outer loader decrypts and hands an inner obfuscated chunk to
+ *  load()). Detect that before claiming "full source recovered".
+ *  Returns null for clean source. */
+function obfuscatedCapturedChunk(code) {
+  try {
+    const res = residualObfuscation(String(code || ''), 'lua');
+    if (res && res.obfuscated && res.confidence >= 60) {
+      return {
+        confidence: res.confidence,
+        family: res.residualFamily?.name || 'obfuscated Lua',
+        signals: (res.signals || []).slice(0, 3).map((s) => s.label),
+      };
+    }
+  } catch { /* scoring is advisory */ }
+  return null;
 }
 
 /** Pick the best artifact from captured chunks: largest verified source, else
@@ -1676,6 +1935,25 @@ async function chunkArtifactResult(art, h, detected, stages, t0, inBuffer, lang,
     };
   }
   const verifyLang = art.lang === 'js' ? 'js' : 'lua';
+  const innerObs = art.lang === 'js' ? null : obfuscatedCapturedChunk(art.code);
+  if (innerObs) {
+    stage('chunk-capture:layer', `intermediate payload still obfuscated (${innerObs.family}, ${innerObs.confidence}% residual) — not original source`);
+    return {
+      ok: true,
+      preserveLift: true, // keep the captured inner layer byte-faithful (no polish/rename)
+      code: art.code,
+      binaryOutput: false,
+      outputBuffer: null,
+      codeName: 'layer-payload.lua',
+      detected, stages, durationMs, lang,
+      verification: verifyCode(art.code, { lang: 'lua', filename: 'layer-payload.lua' }),
+      originalSize: inBuffer.length,
+      recoveredSize: art.code.length,
+      how: `jailed VM run — decrypted intermediate layer captured at load() (still obfuscated: ${innerObs.family})`,
+      partialNote: `**Intermediate obfuscated layer only** — the outer loader decrypted a payload inside the jailed VM and handed a second obfuscated Lua layer to load(). The ${art.code.length}-byte chunk below is that inner payload (${innerObs.family} shape, ${innerObs.confidence}% residual obfuscation${innerObs.signals.length ? `: ${innerObs.signals.join('; ')}` : ''}), not the original source. The outer layer is peeled; the inner layer still needs its own devirtualization.`,
+      engine: null,
+    };
+  }
   return {
     ok: true,
     code: art.code,
@@ -1707,7 +1985,10 @@ async function tryHarvest(inputPath, detected, lang, stage, stages, t0, inBuffer
   if (art) {
     const artLen = art.kind === 'source' ? (art.code || '').length : (art.text || '').length;
     if (artLen >= 256 || inBuffer.length < 8192) {
-      stage('chunk-capture', `${art.kind} (${art.kind === 'source' ? art.lang : art.format}) — complete recovery via load()-hook`);
+      const innerObs = art.kind === 'source' && art.lang !== 'js' ? obfuscatedCapturedChunk(art.code) : null;
+      stage('chunk-capture', innerObs
+        ? `intermediate layer captured via load()-hook — still obfuscated (${innerObs.family}, ${innerObs.confidence}%)`
+        : `${art.kind} (${art.kind === 'source' ? art.lang : art.format}) — complete recovery via load()-hook`);
       return chunkArtifactResult(art, h, detected, stages, t0, inBuffer, lang, { stage });
     }
     stage('chunk-capture:stub', `${artLen}-byte load() artifact is an environment probe, not the payload (input ${inBuffer.length} B) — falling through`);

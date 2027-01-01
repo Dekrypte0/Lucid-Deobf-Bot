@@ -196,7 +196,7 @@ function parseLphxStdout(stdout) {
  * @returns {Promise<{ok:boolean, code?:string, how?:string, verification?:object,
  *   meta?:object, error?:string}>}
  */
-export async function deobfuscateAeroLuraphLogger(source, { filename = 'input.lua', timeoutMs = 90_000 } = {}) {
+export async function deobfuscateAeroLuraphLogger(source, { filename = 'input.lua', timeoutMs = 90_000, signal = null } = {}) {
   if (!hasAeroLuraphLogger()) {
     return { ok: false, error: 'Aero Luraph-Logger V2 unavailable (lphx.py, python3 or vendor/bin luau runtime missing)' };
   }
@@ -215,7 +215,11 @@ export async function deobfuscateAeroLuraphLogger(source, { filename = 'input.lu
       timeoutMs: outerMs,
       maxBuffer: 32 * 1024 * 1024,
       label: 'aero-luraph-logger',
+      signal,
     });
+    if (r.killed && signal?.aborted) {
+      return { ok: false, error: 'Luraph-Logger V2 aborted after a parallel lane settled' };
+    }
     const stdout = String(r.stdout || '');
     const parsed = parseLphxStdout(stdout);
     const seconds = secondsSince(t0);
@@ -308,7 +312,7 @@ function parseCompatRubric(text) {
  * @returns {Promise<{ok:boolean, code?:string, how?:string, verification?:object,
  *   meta?:object, error?:string}>}
  */
-export async function deobfuscateAeroLuraphCompat(source, { filename = 'input.lua', timeoutMs = 90_000 } = {}) {
+export async function deobfuscateAeroLuraphCompat(source, { filename = 'input.lua', timeoutMs = 90_000, signal = null } = {}) {
   if (!hasAeroLuraphCompat()) {
     return { ok: false, error: 'Aero Luraph v15.1 compat engine unavailable (deob.py or runtime binaries missing)' };
   }
@@ -332,9 +336,13 @@ export async function deobfuscateAeroLuraphCompat(source, { filename = 'input.lu
       timeoutMs: outerMs,
       maxBuffer: 64 * 1024 * 1024,
       label: 'aero-luraph-compat',
+      signal,
     });
     const seconds = secondsSince(t0);
     const stderrTail = String(r.stderr || '').split(/\r?\n/).filter(Boolean).slice(-2).join(' | ').slice(0, 220);
+    if (r.killed && signal?.aborted) {
+      return { ok: false, error: `compat aborted after ${seconds}s — no gate-1 lift before the grace deadline` };
+    }
     if (r.code !== 0) return { ok: false, error: `compat exit ${r.code}${stderrTail ? ` — ${stderrTail}` : ''}` };
     let code = '';
     try { code = fs.readFileSync(outPath, 'utf8'); } catch { /* no result */ }

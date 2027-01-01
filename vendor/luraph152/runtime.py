@@ -38,11 +38,15 @@ def _luau_host():
     override = os.environ.get("LURAPH152_LUAU_HOST")
     if override:
         return Path(override)
-    for name in ("luau-envlog", "luau-envlog.exe"):
+    # Platform-matched host first: both binaries may be vendored side by side
+    # (the POSIX ELF for Linux and the PE build for Windows), and picking the
+    # wrong one yields WinError 193 on Windows / ENOEXEC on Linux.
+    names = ("luau-envlog.exe", "luau-envlog") if os.name == "nt" else ("luau-envlog", "luau-envlog.exe")
+    for name in names:
         candidate = ASSETS / name
         if candidate.exists():
             return candidate
-    return ASSETS / "luau-envlog"
+    return ASSETS / names[0]
 EVENTS = (
     b"CALL\t", b"RESULT\t", b"ENTER\t", b"STEP\t", b"READ\t", b"FUNCTION\t",
     b"CAPTURE\t", b"DEF\t", b"D\t", b"RFRAME\t", b"RCHILD\t", b"RCAPTURE\t",
