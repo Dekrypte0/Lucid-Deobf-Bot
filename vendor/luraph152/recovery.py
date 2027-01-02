@@ -12,12 +12,44 @@ def concrete(vm, text):
     return re.sub(FIELD, lambda m: operand(vm, m[0]), text)
 
 
+def comparison_slot(vm, text):
+    """Return (slot expression, operator, value expression) for a register test."""
+    match = EXPR.fullmatch(text)
+    if not match or not match[4]:
+        return None
+    operator = match[3]
+    if operator not in ("==", "~="):
+        return None
+    left, right = match[2], match[4]
+    register = re.fullmatch(r"REG\[(" + FIELD + r")\]", left)
+    other = re.fullmatch(r"(" + FIELD + r"|\d+(?:\.\d+)?)", right)
+    if register and other:
+        return concrete(vm, register[1]), operator, concrete(vm, other[1])
+    register = re.fullmatch(r"REG\[(" + FIELD + r")\]", right)
+    other = re.fullmatch(r"(" + FIELD + r"|\d+(?:\.\d+)?)", left)
+    if register and other:
+        return concrete(vm, register[1]), operator, concrete(vm, other[1])
+    return None
+
+
 def abstract(vm, text):
+    compare = comparison_slot(vm, text)
+    if compare:
+        slot, operator, value = compare
+        return (
+            "__cmpreg152(" + vm.reg + "," + slot + ',"' + operator + '",' + value + ")"
+        )
     match = EXPR.fullmatch(text)
     if match:
         operator = match[3] or (match[1] or "").strip()
         args = [match[2]] + ([match[4]] if match[4] else [])
         return '__abstract152("' + operator + '",' + ",".join(concrete(vm, arg) for arg in args) + ")"
+    negated = re.fullmatch(r"not\((.*)\)", text)
+    if negated:
+        inner = abstract(vm, negated[1])
+        if inner == "__unknown152":
+            return inner
+        return '__abstract152("not",' + inner + ")"
     if text in ("true", "false"):
         return text
     if text == "nil":
@@ -27,7 +59,23 @@ def abstract(vm, text):
     bit = re.fullmatch(rf"(\w+)\(({ATOM}),({ATOM})\)", text)
     if bit:
         return "__bit152(" + bit[1] + "," + concrete(vm, bit[2]) + "," + concrete(vm, bit[3]) + ")"
+    lookup = re.fullmatch(r"([A-Za-z_]\w*)\[(" + FIELD + r")\]", text)
+    if lookup and lookup[1] in parameters(vm):
+        return "__lookup152(" + lookup[1] + "," + concrete(vm, lookup[2]) + ")"
+    index = re.fullmatch(r"([A-Za-z_]\w*\[" + FIELD + r"\])\[(" + FIELD + r")\]", text)
+    if index and re.fullmatch(FIELD, index[1][index[1].index("["):][1:-1]):
+        owner = index[1][:index[1].index("[")]
+        if owner == "REG" or owner in parameters(vm):
+            return "__field152(" + concrete(vm, index[1]) + "," + concrete(vm, index[2]) + ")"
     return "__unknown152"
+
+
+def parameters(vm):
+    cached = getattr(vm, "_decode_parameters", None)
+    if cached is None:
+        cached = frozenset(factory_parameters(vm))
+        vm._decode_parameters = cached
+    return cached
 
 
 def updates(vm, handler, kinds):
@@ -69,6 +117,36 @@ def update_part(vm, handler, kinds):
             "__depends152(" + dest + "," + operand(vm, dependency) + ");"
             + vm.reg + "[" + dest + "]=__uint32152(" + concrete(vm, source) + ");"
         )
+    multi_call = re.fullmatch(
+        r"REG\[(" + FIELD + r")\],REG\[(" + FIELD + r")\]=REG\[(" + FIELD + r")\]\((.*)\);?",
+        handler.strip(),
+    )
+    if multi_call:
+        dests = [multi_call[1], multi_call[2]]
+        deps = [operand(vm, multi_call[3])]
+        deps += [operand(vm, name) for name in re.findall(r"REG\[(" + FIELD + r")\]", multi_call[4])]
+        entries = []
+        for dest in dests:
+            target = operand(vm, dest)
+            entries.append(
+                "__depends152(" + ",".join([target, *deps]) + ");"
+                + vm.reg + "[" + target + "]=__unknown152;"
+            )
+        for dest in dests:
+            entries.append("__invalidate152(" + vm.reg + "," + operand(vm, dest) + ",1);")
+        return "".join(entries)
+    cell_read = re.fullmatch(
+        r"(\w+)=(\w+)\[(" + FIELD + r")\];REG\[(" + FIELD + r")\]=\1\[4\]\[\1\[6\]\];?",
+        handler.strip(),
+    )
+    if cell_read:
+        _, owner, index, dest = cell_read.groups()
+        target = operand(vm, dest)
+        if owner in parameters(vm):
+            return (
+                "__depends152(" + target + "," + operand(vm, index) + ");"
+                + vm.reg + "[" + target + "]=__cell152(" + owner + "," + operand(vm, index) + ");"
+            )
     pattern = rf"\b(\w+)=({FIELD});REG\[\1\],REG\[\1\+1\]=({ATOM}),({ATOM});|REG\[({FIELD})\]=(.*?);"
     for match in re.finditer(pattern, handler):
         if match[1]:
@@ -122,6 +200,29 @@ def instruction(vm, loop, opcode):
         return ""
     if re.fullmatch(r"\w+=\w+\[" + FIELD + r"\];\w+\[5\]\[\w+\[4\]\]=" + FIELD + ";", handler):
         return ""
+    cell_write = re.fullmatch(
+        r"(\w+)=(\w+)\[(" + FIELD + r")\];\1\[4\]\[\1\[6\]\]=(" + ATOM + r");", handler
+    )
+    if cell_write and cell_write[2] in parameters(vm):
+        fields = tuple(dict.fromkeys(re.findall(FIELD, handler)))
+        reads = []
+        for name in fields:
+            column, _, offset = name[1:].partition(":")
+            reads.append(column + "[" + vm.pc + ("+" + offset if offset else "") + "]")
+        return (
+            "__instruction152({"
+            + ",".join('"' + f + '"' for f in fields)
+            + "},{},"
+            + ",".join(reads)
+            + ");"
+            + "__setcell152("
+            + cell_write[2]
+            + ","
+            + operand(vm, cell_write[3])
+            + ","
+            + abstract(vm, cell_write[4])
+            + ");"
+        )
     if not handler or (not re.search(r"\bREG\b", handler) and "return " not in handler):
         return raw
     fields = tuple(dict.fromkeys(re.findall(FIELD, handler)))
@@ -388,7 +489,12 @@ def walker(vm):
             h = vm.handler(loop, opcode)
             if "/3;" in h:
                 upvalues.update(re.findall(r"\w+\[\w+\]=(\w+)\[\w+\];", h))
-    prelude = "".join("local " + name + "={};" for name in sorted(upvalues) if name not in vm.cols and name != "REG")
+    parameters = set(factory_parameters(vm))
+    prelude = "".join(
+        "local " + name + "={};"
+        for name in sorted(upvalues)
+        if name not in vm.cols and name != "REG" and name not in parameters
+    )
     return "function(" + ",".join(factory_parameters(vm)) + ")" + prelude + setup + vm.reg + "=__registers152();" + body + "end"
 
 
@@ -560,10 +666,11 @@ class Recovery:
                 for outcome, targets in alternatives[proto_id, key].items():
                     if len(targets) > 1:
                         resolved = set().union(*(endpoints(target, set()) for target in targets))
-                        if len(resolved) != 1:
+                        canonical = {None if item is None else item[:3] for item in resolved}
+                        if len(canonical) != 1:
                             raise ValueError(f"ambiguous recovered successor at {key}")
                         targets = resolved
-                    proto.edges[key][outcome] = next(iter(targets))
+                    proto.edges[key][outcome] = frozenset(targets)
             outcomes = defaultdict(set)
             for key, edges in proto.edges.items():
                 outcomes[key[:3]].update(edges)
@@ -600,7 +707,8 @@ class Recovery:
                     if recovered is None:
                         continue
                     if all(op.kind in ("vm", "jump") for op in recovered.ops):
-                        work.extend(proto.edges[key].values())
+                        for targets in proto.edges[key].values():
+                            work.extend(targets)
                     else:
                         found.add(key)
                 cache[start] = found
@@ -633,10 +741,11 @@ class Recovery:
                 possible = set()
                 conditional = any(op.kind in ("test", "next") for op in step.ops)
                 for raw in matches:
-                    for outcome, target in proto.edges[raw].items():
+                    for outcome, targets in proto.edges[raw].items():
                         if conditional and step.taken is not None and outcome != step.taken:
                             continue
-                        possible.update(guest_entries(target))
+                        for target in targets:
+                            possible.update(guest_entries(target))
                 previous = step.pc
 
     def metrics(self):

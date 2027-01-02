@@ -156,7 +156,7 @@ class Function:
                 raise ValueError("recovered loop layout exceeds limits")
             step = proto.steps[raw]
             for part, op in enumerate(step.ops):
-                key = (step.loop, step.pc, part)
+                key = (step.loop, step.pc, part, step.opcode)
                 if op.kind in ("for", "generic"):
                     if key in stack:
                         raise ValueError("loop setup reentered before loop exit")
@@ -166,14 +166,15 @@ class Function:
                         raise ValueError("recovered iteration without loop setup")
                     if owners.setdefault(raw, stack[-1]) != stack[-1]:
                         raise ValueError("ambiguous recovered loop owner")
-            for outcome, target in proto.edges[raw].items():
+            for outcome, targets in proto.edges[raw].items():
                 after = stack[:-1] if any(op.kind == "next" for op in step.ops) and outcome is False else stack
-                work.append((target, after))
+                for target in targets:
+                    work.append((target, after))
         points = {}
         for raw, step in proto.steps.items():
             items = []
             for part, op in enumerate(step.ops):
-                key = (step.loop, step.pc, part)
+                key = (step.loop, step.pc, part, step.opcode)
                 if op.kind in ("vm", "jump"):
                     continue
                 if op.kind == "unknown":
@@ -219,8 +220,9 @@ class Function:
                 raise ValueError("inconsistent recovered iteration variables")
             header.op = replace(header.op, out=op.out)
 
-        def resolve(raw):
-            seen = set()
+        def resolve(raw, seen=None):
+            if seen is None:
+                seen = set()
             while raw is not None:
                 if points[raw]:
                     return points[raw][0]
@@ -230,7 +232,14 @@ class Function:
                 edges = proto.edges[raw]
                 if len(edges) != 1:
                     raise ValueError("branch without recovered guest condition")
-                raw = next(iter(edges.values()))
+                targets = next(iter(edges.values()))
+                if len(targets) == 1:
+                    raw = next(iter(targets))
+                    continue
+                resolved = {resolve(target, seen | {raw}) for target in targets}
+                if len(resolved) != 1:
+                    raise ValueError("ambiguous recovered successor")
+                return resolved.pop()
             return None
 
         self.start = resolve(proto.entry)
@@ -243,8 +252,11 @@ class Function:
             step = proto.steps[raw]
             if any(op.kind in ("for", "generic") for op in step.ops):
                 continue
-            for outcome, target in proto.edges[raw].items():
-                node.link(outcome, resolve(target))
+            for outcome, targets in proto.edges[raw].items():
+                resolved = {resolve(target) for target in targets}
+                if len(resolved) != 1:
+                    raise ValueError(f"ambiguous recovered successor for {node.op}")
+                node.link(outcome, resolved.pop())
         for key, node in self.nodes.items():
             if node.op.kind in ("test", "for", "generic") and set(node.edges) != {True, False}:
                 self.partial.append(dict(function=self.number, pc=key[1], condition=str(node.op)))
@@ -565,7 +577,7 @@ class Program:
                         if child is None:
                             self.missing.append(dict(function=fn.number, pc=step.pc))
                             continue
-                        site = (step.loop, step.pc, part)
+                        site = (step.loop, step.pc, part, step.opcode)
                         if site in fn.children:
                             existing = fn.children[site]
                             if existing.prototype != child or existing.captures != proto.captures[raw]:

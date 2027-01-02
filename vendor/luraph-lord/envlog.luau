@@ -6563,10 +6563,15 @@ do
 			local derived = false
 			local v = byseq[steps[1]]
 			local prefix = toks[1]
+			local chain = CFG.fetch_dbg and { tostring(steps[1]) } or nil
 			for si = 2, #steps do
 				prefix ..= "," .. toks[si]
 				if R.type(v) ~= "table" then v = nil break end
 				local k = steps[si]
+				if chain then
+					R.insert(chain, "#" .. R.tostring(ids[v]) .. (R.getmetatable(v) ~= nil and "m" or "p")
+						.. "[" .. R.tostring(k) .. "]")
+				end
 				local x
 				if si == 2 then
 					x = v[k]
@@ -6613,6 +6618,11 @@ do
 							if R.type(k0) ~= "table" then k0 = CHAIN.opArray(v) end
 							fstats.last = "plain ok=" .. R.tostring(ok) .. " operand=" .. R.tostring(R.type(k0) == "table" and R.rawget(k0, k) or "?")
 								.. " mt=" .. R.tostring(R.getmetatable(v) ~= nil) .. " y=" .. string.sub(R.tostring(y), 1, 60)
+								.. (chain and (" si=" .. si .. " tid=" .. R.tostring(ids[v]) .. " k0tid=" .. R.tostring(R.type(k0) == "table" and ids[k0] or "?")
+									.. " chain=" .. R.concat(chain, ">") .. " nv=" .. R.tostring(#steps) .. " d=" .. R.tostring(derived) .. " str=" .. R.tostring(rawget(v, k) ~= nil) .. " _=" .. tostring(y == nil)
+									.. " snap=" .. R.tostring(snapTabs[v] ~= nil) .. " snapk=" .. R.tostring(snapTabs[v] ~= nil and R.rawget(snapTabs[v], k) ~= nil)
+									.. " fk=" .. R.tostring(forced[v] ~= nil and R.rawget(forced[v], k) ~= nil)
+									.. " curk=" .. R.tostring(R.rawget(v, k) ~= nil)) or "")
 						end
 						if ok and y ~= nil then
 							x = y
@@ -6918,6 +6928,7 @@ do
 			-- "+<more>" (added to the applied ones), else a full set
 			local sessDerived, sessForced, sessBufs = {}, {}, {}
 			local sessSpecs, fetchRecovers = {}, 0
+			local dbgWatch, dbgT = nil, nil
 			-- a new reader of the same dump (the final lift after the last
 			-- constant round) marks its first request with "*": that answer
 			-- carries every table made since the dump (ids are stable), later
@@ -6965,8 +6976,32 @@ do
 					for proto in R.next, dumpProtoSet do sentProtos[proto] = true end
 				end
 				local fetchErrs = {}
+				local dbg = {}
+				local T29 = nil
+				if CFG.fetch_dbg then
+					R.pcall(function()
+						local r = byseq[29]
+						local d = r.d
+						T29 = R.rawget(R.rawget(d, 1), 1)
+					end)
+					if R.type(T29) ~= "table" then T29 = nil end
+					if T29 and (dbgT ~= T29 or not dbgWatch) then
+						dbgT = T29
+						dbgWatch = {}
+						for k, x in R.next, T29 do dbgWatch[k] = x end
+					end
+				end
 				for path in string.gmatch(req, "[^;]+") do
 					local ok, v = R.pcall(decodeAny, path, sessDerived, sessForced)
+					if CFG.fetch_dbg and T29 then
+						for k, old in R.next, dbgWatch do
+							local cur = R.rawget(T29, k)
+							if cur ~= old then
+								R.insert(dbg, '"' .. (R.gsub(R.tostring(path) .. " chg " .. R.tostring(k) .. (cur == nil and " NIL" or " VAL"), "[^%w%.,:+/=%-]", "")) .. '"')
+								dbgWatch[k] = cur
+							end
+						end
+					end
 					if (not ok or v == nil) and CFG.fetch_recover ~= false then
 						-- Round 34: a request for an operand the lifter got from a junk path runs
 						-- Luraph's decoder on garbage; it returns nothing but leaves the shared
@@ -6980,13 +7015,33 @@ do
 							for _, r in R.ipairs(applyBufs(spec)) do R.insert(sessBufs, r) end
 						end
 						fetchRecovers += 1
+						if CFG.fetch_dbg and T29 then
+							for k, x in R.next, T29 do dbgWatch[k] = x end
+							for k in R.next, dbgWatch do
+								if R.rawget(T29, k) == nil then dbgWatch[k] = nil end
+							end
+						end
+						-- retry once on the restored state: answering another request can
+						-- consume shared decoder state (constant descriptors), which made
+						-- a later requested slot read as nil
+						for k in R.next, sessDerived do sessDerived[k] = nil end
+						ok, v = R.pcall(decodeAny, path, sessDerived, sessForced)
+						if CFG.fetch_dbg and T29 then
+							for k, old in R.next, dbgWatch do
+								local cur = R.rawget(T29, k)
+								if cur ~= old then
+									R.insert(dbg, '"' .. (R.gsub("RETRY " .. R.tostring(path) .. " chg " .. R.tostring(k) .. (cur == nil and " NIL" or " VAL"), "[^%w%.,:+/=%-]", "")) .. '"')
+									dbgWatch[k] = cur
+								end
+							end
+						end
 					end
 					if not ok or v == nil then
 						-- Round 34: why a request got no answer (the lifter logs it: DEVIRT_FETCH_LOG)
 						local why = ok and ("nil; " .. R.tostring(fstats.lastErr) .. "; " .. R.tostring(fstats.last)) or R.tostring(v)
 						fstats.last = nil
 						fstats.lastErr = nil
-						R.insert(fetchErrs, '"' .. (R.gsub(string.sub(why, 1, 160), ".", function(c)
+						R.insert(fetchErrs, '"' .. (R.gsub(string.sub(why, 1, 640), ".", function(c)
 							local b = R.byte(c)
 							if b < 32 or b > 126 or b == 34 or b == 92 then return R.fmt("\\u%04x", b) end
 							return nil
@@ -7027,7 +7082,9 @@ do
 					j += 1
 				end
 				sentEnd = #queue
-				return '{"t":' .. R.fmt("%.4f", R.clock() - t0) .. ',"recovers":' .. fetchRecovers .. ',"errs":[' .. R.concat(fetchErrs, ",") .. '],"values":[' .. R.concat(vals, ",") .. '],"protos":{'
+				return '{"t":' .. R.fmt("%.4f", R.clock() - t0) .. ',"recovers":' .. fetchRecovers .. ',"errs":[' .. R.concat(fetchErrs, ",") .. ']'
+					.. (#dbg > 0 and (',"dbg":[' .. R.concat(dbg, ",") .. ']') or '')
+					.. ',"values":[' .. R.concat(vals, ",") .. '],"protos":{'
 					.. R.concat(newProtos, ",") .. '},"tables":{' .. R.concat(parts, ",") .. "}}"
 			end
 		end

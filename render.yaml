@@ -44,7 +44,7 @@ services:
       - key: PREFIX
         value: "."
       - key: NODE_VERSION
-        value: "22"
+        value: "24"
       - key: ENGINE_URL
         value: https://github.com/LegendXD221/BypassX-Deobf-Bot/releases/latest/download/bypassx-deobf.gz
       - key: ENGINE_TIMEOUT_S

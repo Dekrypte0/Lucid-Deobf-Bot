@@ -702,11 +702,53 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
           stage('luraph152:miss', 'v15.2 pipeline did not pass the trace-match gate — falling through to the other Luraph routes');
         }
       }
+      // v2.45.0 — the lord (Nexus 14.x–15.2) capture/lift is started early by
+      // the Aero race below when the host has spare cores, and is aborted as
+      // soon as a preferred lane (compat gate-1 or logger full) lands.
+      const lordEligible = isLuraphFamily && hasLuraphLord() && luraphLordSupported(detected.version);
+      const lordAbort = new AbortController();
+      let lordPromise = null;
+      let lordStartedAt = 0;
+      const startLord = () => {
+        if (!lordEligible || lordPromise) return lordPromise;
+        lordStartedAt = Date.now();
+        stage('luraph-lord', `Nexus 14.x–15.2 engine — fake Roblox env + VM capture + static lift (${detected.version || 'auto'})`);
+        lordPromise = deobfuscateLuraphLord(utf8OrLatin1(working), {
+          filename,
+          timeoutMs: Math.min(CONFIG.engineTimeoutMs, 420_000),
+          version: detected.version,
+          signal: lordAbort.signal,
+        }).catch((e) => ({ ok: false, error: String(e?.message || e).slice(0, 300) }));
+        return lordPromise;
+      };
+      const stopLord = async () => {
+        if (!lordPromise) return null;
+        lordAbort.abort();
+        try { return await lordPromise; } catch { return null; }
+      };
+      // Wait for the lord run, aborting it once `capMs` from its start passes
+      // (the hybrid v15.1 cap keeps a stuck lift from holding the whole job).
+      const awaitLord = async (capMs) => {
+        const p = lordPromise || startLord();
+        if (!p) return null;
+        const remaining = Math.max(0, lordStartedAt + capMs - Date.now());
+        let timer = null;
+        const timeoutP = new Promise((resolve) => {
+          timer = setTimeout(() => { lordAbort.abort(); resolve({ aborted: true }); }, remaining);
+          timer.unref?.();
+        });
+        const out = await Promise.race([p.then((r) => ({ r })), timeoutP]);
+        if (timer) clearTimeout(timer);
+        if (out && out.aborted) return await p;
+        return out ? out.r : await p;
+      };
       if (isLuraphFamily) {
         const COMPAT_GRACE_MS = 12_000;
         const compatAbort = new AbortController();
         const loggerAbort = new AbortController();
-        const compatTask = (/^v?15\.1(?:\.|$)/.test(luraphVersion) && hasAeroLuraphCompat())
+        const compatEligible = /^v?15\.1(?:\.|$)/.test(luraphVersion) && hasAeroLuraphCompat();
+        const loggerEligible = hasAeroLuraphLogger();
+        const compatTask = compatEligible
           ? (async () => {
             stage('aero-luraph-compat', 'Aero Luraph v15.1 compat engine — gate-1 complete-lift candidate');
             const comp = await deobfuscateAeroLuraphCompat(utf8OrLatin1(working), {
@@ -722,7 +764,7 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
             return comp;
           })()
           : Promise.resolve(null);
-        const loggerTask = hasAeroLuraphLogger()
+        const loggerTask = loggerEligible
           ? (async () => {
             stage('aero-luraph-logger', 'Luraph-Logger V2 — full devirt + fast trace backup');
             const lg = await deobfuscateAeroLuraphLogger(utf8OrLatin1(working), {
@@ -739,6 +781,16 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
             return lg;
           })()
           : Promise.resolve(null);
+        // On multi-core hosts lord overlaps the Aero lanes when it can: for
+        // builds without a compat lane (v14.x, v15.0, v15.2 fallbacks) it
+        // starts right away; for v15.1 compat builds it starts as soon as the
+        // first Aero lane settles without a winning lift, so the initial
+        // compat+logger trace phase is not slowed and a compat gate-1 hit or
+        // logger full lift still aborts lord at once. Small hosts keep the
+        // sequential order (lord starts below after the Aero lanes settle).
+        const cores = (typeof os.availableParallelism === 'function' ? os.availableParallelism() : os.cpus().length) || 1;
+        const overlapLord = lordEligible && cores >= 4;
+        if (overlapLord && !compatEligible) startLord();
         // Both lanes start together, but a slow compat run no longer blocks a
         // ready logger result forever: once the logger settles, compat gets a
         // short grace window for its fast gate-1 hits (~8-10 s on real
@@ -751,6 +803,11 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
         const settleCompat = compatTask.then((r) => { compatSettled = true; comp = r; return r; });
         const settleLogger = loggerTask.then((r) => { loggerSettled = true; lg = r; return r; });
         await Promise.race([settleCompat, settleLogger]);
+        const compHitReady = Boolean(comp && comp.ok && comp.code);
+        const loggerFullReady = Boolean(lg && lg.ok && lg.meta?.mode === 'full');
+        if (overlapLord && compatEligible && !lordPromise && !compHitReady && !loggerFullReady) {
+          startLord();
+        }
         if (!loggerSettled) {
           if (comp && comp.ok && comp.code) {
             loggerAbort.abort();
@@ -776,6 +833,7 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
           }
         }
         if (comp && comp.ok && comp.code) {
+          await stopLord();
           return {
             ok: true,
             preserveLift: true,
@@ -791,9 +849,10 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
             engine: await engine.probe(),
           };
         }
-        if (/^v?15\.1(?:\.|$)/.test(luraphVersion) && hasAeroLuraphCompat()) compatRejected = true;
+        if (compatEligible) compatRejected = true;
         if (lg && lg.ok && lg.code) {
           if (lg.meta?.mode === 'full') {
+            await stopLord();
             return {
               ok: true,
               preserveLift: true,
@@ -901,15 +960,16 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
       // is the PRIMARY Luraph route (covers v14.1–v15.2 incl. the 14.1–14.5 gap
       // the vendored toolchain never spanned); older/unknown versions fall
       // through to the standard chain on an honest miss.
-      if (isLuraphFamily && hasLuraphLord() && luraphLordSupported(detected.version)) {
-        stage('luraph-lord', `Nexus 14.x–15.2 engine — fake Roblox env + VM capture + static lift (${detected.version || 'auto'})`);
+      if (isLuraphFamily && lordEligible) {
         // When the v15.1 compat lane already rejected this build and an honest
         // Aero partial trace is in hand, cap the lord attempt so a stuck
-        // lift_program cannot hold the job for the whole engine budget.
+        // lift_program cannot hold the job for the whole engine budget. The
+        // cap is measured from lord start even when it overlapped the Aero
+        // lanes above.
         const lordTimeout = (compatRejected && aeroPartial && luraphV15)
           ? Math.min(CONFIG.engineTimeoutMs, 90_000)
           : Math.min(CONFIG.engineTimeoutMs, 420_000);
-        const lord = await deobfuscateLuraphLord(utf8OrLatin1(working), { filename, timeoutMs: lordTimeout, version: detected.version });
+        const lord = await awaitLord(lordTimeout);
         if (lord && lord.ok && lord.code && !lord.meta?.trace) {
           const lordLines = luaSubstance(lord.code).lineCount;
           if (!isTrivialPrintOnly(lord.code)) {
@@ -926,10 +986,12 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
               originalSize: buffer.length,
               recoveredSize: lord.code.length,
               how: lord.how,
-              ...(lord.meta?.partial ? {
-                partialNote: lord.meta.partialNote
-                  || 'Partial lift — the lord engine could not lift every VM block; this is not a complete devirtualization.',
-              } : {}),
+              ...(lord.meta?.partial
+                ? {
+                  partialNote: lord.meta.partialNote
+                    || 'Partial lift — the lord engine could not lift every VM block; this is not a complete devirtualization.',
+                }
+                : (lord.meta?.partialNote ? { partialNote: lord.meta.partialNote } : {})),
               engine: await engine.probe(),
             };
           }
@@ -965,10 +1027,12 @@ async function deobfuscateOnce({ buffer, filename = 'input.lua', hintId = null, 
             originalSize: buffer.length,
             recoveredSize: lord.code.length,
             how: lord.how,
-            ...(lord.meta?.partial ? {
-              partialNote: lord.meta.partialNote
-                || 'Partial lift — the lord engine could not lift every VM block; this is not a complete devirtualization.',
-            } : {}),
+            ...(lord.meta?.partial
+              ? {
+                partialNote: lord.meta.partialNote
+                  || 'Partial lift — the lord engine could not lift every VM block; this is not a complete devirtualization.',
+              }
+              : (lord.meta?.partialNote ? { partialNote: lord.meta.partialNote } : {})),
             engine: await engine.probe(),
           };
         }

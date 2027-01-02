@@ -16,6 +16,12 @@ def access(obj, key):
 def expression(args, operator):
     if not operator:
         return ", ".join(args)
+    if operator == "not" or operator.startswith("not "):
+        inner_operator = operator[4:] if operator.startswith("not ") else ""
+        if len(args) == 1 and not inner_operator:
+            return "not " + args[0]
+        inner = expression(args, inner_operator) if len(args) > 1 or inner_operator else args[0]
+        return "not (" + inner + ")"
     if len(args) == 1:
         return operator + (" " if operator == "not" or args[0].startswith("-") else "") + args[0]
     return f"{args[0]} {operator} {args[1]}"

@@ -46,6 +46,28 @@ def loop_body(text):
     raise ValueError("incomplete VM loop")
 
 
+def strip_wrapper(body, var):
+    """Remove save/restore wrappers around an inner opcode dispatch tree."""
+    pos, targets, sources = 0, [], []
+    while not re.match(r"if " + var + r"\s*(?:==|~=|<=|>=|<|>)", body[pos:]):
+        match = re.match(r"(?:local )?([\w,]+)=([\w,]+);", body[pos:])
+        if not match or pos > 512:
+            return None
+        left, right = match[1].split(","), match[2].split(",")
+        if len(left) != len(right):
+            return None
+        targets += left
+        sources += right
+        pos += match.end()
+    if not targets:
+        return None
+    restore = ",".join(sources) + "=" + ",".join(targets) + ";"
+    if not body.endswith(restore):
+        return None
+    inner = body[pos:-len(restore)]
+    return inner if inner.startswith("if ") else None
+
+
 def specialize(body, var, opcode):
     test = re.compile(r"(not\()?" + var + r"(==|~=|>=|<=|<|>)(\d+)\)?")
     tail = ""
@@ -56,6 +78,11 @@ def specialize(body, var, opcode):
             restore = f"{saved[2]}={saved[1]};"
             if body.endswith(restore):
                 body = body[saved.end():-len(restore)]
+        if not body.startswith("if "):
+            unwrapped = strip_wrapper(body, var)
+            if unwrapped is None:
+                break
+            body = unwrapped
         if not body.startswith("if "):
             break
         cases, rest = branches(body)

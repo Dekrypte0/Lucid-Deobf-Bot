@@ -83,19 +83,70 @@ env.__bit152 = function(fn,a,b)
     local ok,value = pcall(fn,a,b)
     return ok and value or unknown
 end
+env.__lookup152 = function(t, k)
+    local value = type(t) == "table" and t[k] or nil
+    if value == nil then return nilValue end
+    return value
+end
+env.__field152 = function(t, k)
+    local kind = type(t)
+    if kind ~= "table" and kind ~= "string" and kind ~= "userdata" then return unknown end
+    if k == nilValue or k == unknown then return unknown end
+    local ok, value = pcall(function() return t[k] end)
+    if not ok then return unknown end
+    if value == nil then return nilValue end
+    return value
+end
+env.__cell152 = function(t, k)
+    local cell = type(t) == "table" and t[k] or nil
+    if type(cell) ~= "table" then return unknown end
+    local owner, slot = cell[4], cell[6]
+    if type(owner) ~= "table" then return unknown end
+    local ok, value = pcall(function() return owner[slot] end)
+    if not ok then return unknown end
+    if value == nil then return nilValue end
+    return value
+end
+env.__setcell152 = function(t, k, v)
+    local cell = type(t) == "table" and t[k] or nil
+    if type(cell) ~= "table" then return unknown end
+    local owner, slot = cell[4], cell[6]
+    if type(owner) ~= "table" then return unknown end
+    pcall(function() owner[slot] = v == nilValue and nil or v end)
+    return unknown
+end
 env.__uint32152 = function(value)
     if type(value) ~= 'number' then return unknown end
     local reduced = value % 4294967296
     return reduced == reduced and reduced-reduced%1 or 0
 end
+env.__cmpreg152 = function(registers, slot, operator, value)
+    if type(slot) ~= 'number' or type(value) == 'table' and (value == unknown or value.__cmp152) then return unknown end
+    local left = registers[slot]
+    if type(left) == 'table' and left.__cmp152 then left = unknown end
+    if left ~= unknown then
+        if operator == '==' then return left == value end
+        return left ~= value
+    end
+    return {__cmp152=true, registers=registers, slot=slot, value=value, onTrue=(operator == '==')}
+end
 env.__abstract152 = function(operator, a, b)
-    if a == unknown or b == unknown then return unknown end
     if operator == '' then return a end
+    if type(a) == 'table' and a.__cmp152 then
+        if operator == 'not' and b == nil then
+            return {__cmp152=true, registers=a.registers, slot=a.slot, value=a.value, onTrue=not a.onTrue}
+        end
+        return unknown
+    end
+    if type(b) == 'table' and b.__cmp152 then return unknown end
+    if a == unknown or b == unknown then return unknown end
     if operator == 'not' then return a == nilValue or not a end
     if a == nilValue then a = nil end
     if b == nilValue then b = nil end
     if operator == '#' then return type(a)=='string' and #a or unknown end
     if operator == '-' and b == nil then return type(a)=='number' and -a or unknown end
+    if operator == '==' then return a == b end
+    if operator == '~=' then return a ~= b end
     if (type(a)=='table' or type(a)=='function' or type(a)=='userdata') or
        (type(b)=='table' or type(b)=='function' or type(b)=='userdata') then return unknown end
     local fn = operators[operator]
@@ -155,6 +206,8 @@ env.__visit152 = function(loop, pc, opcode, registers)
     for _,slot in ipairs(active.model.order[point] or {}) do
         values[#values+1] = slot .. '=' .. scalar(registers[slot])
     end
+    local previousPoint = active.current and active.current:match('^([^:]+:[^:]+:[^:]+)') or '-'
+    values[#values+1] = 'p=' .. previousPoint
     local signature = concat(values, '|')
     local context = active.contexts[signature]
     if not context then context = active.nextContext active.nextContext = context + 1 active.contexts[signature] = context end
@@ -207,6 +260,14 @@ env.__instruction152 = function(fields, helpers, ...)
     end
 end
 local function branch(value)
+    if type(value) == 'table' and value.__cmp152 then
+        local selected = branch(unknown)
+        if selected == value.onTrue then
+            local target = value.value
+            value.registers[value.slot] = target == nilValue and nilValue or target
+        end
+        return selected
+    end
     if value ~= unknown then
         local selected = value ~= nilValue and not not value
         active.outcome = selected and 'true' or 'false'
@@ -292,7 +353,9 @@ env.__jump152 = function(registers, slot)
     if not seeds then seeds = {} active.model.seeds[active.point] = seeds end
     seeds[slot] = true
     local target = registers[slot]
-    if type(target) ~= 'number' then error('unresolved indirect VM jump', 0) end
+    if type(target) ~= 'number' then
+        error('unresolved indirect VM jump', 0)
+    end
     return target
 end
 env.__unsupported152 = function(reason) error(reason, 0) end

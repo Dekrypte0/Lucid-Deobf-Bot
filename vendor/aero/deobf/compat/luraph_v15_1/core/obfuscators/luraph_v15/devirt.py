@@ -2312,6 +2312,22 @@ class ProtoLifter:
         pi, ui = vm.proto_index(), vm.upvals_index()
         proto = vals[pi] if len(vals) > pi else None
         ups = vals[ui] if len(vals) > ui else None
+        # Some v15.1 builds call the closure factory with an untraced, empty
+        # table as the proto argument (the real data lives in the captured
+        # state table). Lifting the empty table recurses forever, so route it
+        # through the captured state when one exists, else fail this closure
+        # honestly (the caller stubs it instead of hanging the whole run).
+        if isinstance(proto, LTable) and proto.tid is None and not proto.h:
+            st0 = vals[0] if vals and isinstance(vals[0], LTable) else None
+            cap0 = self.dump.cap_by_state.get(st0.tid) if st0 is not None and st0.tid is not None else None
+            if cap0 is not None and isinstance(cap0.get("self"), LTable):
+                c = ClosureExpr(cap0["self"], [])
+                c.vm = vm
+                c.state_table = st0
+                c.shared_cap = self.dump.shared_cap
+                self.children.append(c)
+                return c
+            raise Unsupported("closure of an empty proto table")
         if not isinstance(proto, LTable) and vals and isinstance(vals[0], LTable) and vals[0] is not self.vmobj:
             # v14.9's closure op calls the maker positionally as
             # (proto, upvals): `S[60](v, y)` -- the model's proto index points

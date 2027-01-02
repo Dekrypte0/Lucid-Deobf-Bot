@@ -816,6 +816,9 @@ class HarnessServer:
         if body is None:
             raise RuntimeError("harness fetch failed: " + err[-300:])
         m = re.search(r"\x00FETCH ([^\n]*)\n", body)
+        if os.environ.get("DEOB_FETCH_RAW"):
+            with open(os.environ["DEOB_FETCH_RAW"], "a", encoding="utf-8") as f:
+                f.write((m.group(1) if m else ("NOFETCH " + body[-500:].replace("\n", "\\n"))) + "\n")
         if not m or m.group(1).startswith("error:"):
             raise RuntimeError("harness fetch failed: " + (m.group(1)[:300] if m else body[-300:]))
         return m.group(1)

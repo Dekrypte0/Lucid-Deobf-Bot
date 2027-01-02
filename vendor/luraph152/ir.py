@@ -1,5 +1,6 @@
 """Lift the selected dispatch handlers. Register snapshots are evidence, never source text."""
 
+import ast
 import math
 import re
 from collections import defaultdict
@@ -31,12 +32,25 @@ def literal(value):
     if value in ("nil", "b:true", "b:false"):
         return value.split(":")[-1]
     if value.startswith("s:"):
-        text = value[2:].replace('"', '\\"')
-        if re.search(r'\\(?!x[0-9a-f]{2}|")', text) or not text.isprintable():
+        text = value[2:]
+        if not text.isprintable():
             raise ValueError("invalid string encoding")
-        return '"' + ESCAPE.sub(lambda m: "\\%03d" % int(m[1], 16), text) + '"'
+        result, pos = ['"'], 0
+        for match in ESCAPE.finditer(text):
+            result.append(text[pos:match.start()].replace("\\", "\\\\").replace('"', '\\"'))
+            result.append("\\%03d" % int(match[1], 16))
+            pos = match.end()
+        result.append(text[pos:].replace("\\", "\\\\").replace('"', '\\"'))
+        result.append('"')
+        return "".join(result)
     if value.startswith("n:"):
         n = value[2:]
+        if n in ("inf", "+inf"):
+            return "(1/0)"
+        if n == "-inf":
+            return "(-1/0)"
+        if n in ("nan", "-nan", "+nan"):
+            return "(0/0)"
         if re.fullmatch(r"-?\d{1,19}", n):
             return n if n != "-0" else "-0.0"
         if math.isfinite(float(n)):
@@ -69,9 +83,39 @@ def literal(value):
 
 
 def registers(base, count):
-    if not (0 <= count <= 256 and 0 <= base <= 4096):
+    if not (0 <= count <= 256 and 0 <= base <= 0x7FFFFFFF):
         raise ValueError("invalid register range")
     return tuple("r" + str(base + k) for k in range(count))
+
+
+def strip_parens(text):
+    while text.startswith("(") and text.endswith(")"):
+        depth = 0
+        for index, char in enumerate(text):
+            if char == "(":
+                depth += 1
+            elif char == ")":
+                depth -= 1
+                if depth == 0 and index != len(text) - 1:
+                    return text
+        text = text[1:-1].strip()
+    return text
+
+
+def split_args(text):
+    args, depth, start = [], 0, 0
+    for index, char in enumerate(text):
+        if char in "([{":
+            depth += 1
+        elif char in ")]}":
+            depth -= 1
+        elif char == "," and depth == 0:
+            args.append(text[start:index].strip())
+            start = index + 1
+    tail = text[start:].strip()
+    if tail:
+        args.append(tail)
+    return args
 
 
 @dataclass(frozen=True)
@@ -120,7 +164,7 @@ class Step:
 
     def index(self, token):
         value = self.reads[token]
-        if not (value.startswith("n:") and 0 <= int(value[2:]) <= 4096):
+        if not (value.startswith("n:") and 0 <= int(value[2:]) <= 0x7FFFFFFF):
             raise ValueError("invalid register or operand")
         return int(value[2:])
 
@@ -130,9 +174,110 @@ class Step:
             if m[3]:
                 return ((self.arg(m[2]), self.arg(m[4])), m[3])
             return ((self.arg(m[2]),), (m[1] or "").strip())
+        negated = re.fullmatch(r"not\((.*)\)", text)
+        if negated:
+            args, operator = self.expression(negated[1])
+            return args, ("not " + operator if operator else "not")
         raise ValueError("unrecognized expression")
 
+    def environment(self, text):
+        env = {}
+        pattern = re.compile(
+            r"(?:^|(?<=;))\s*(?:local\s+)?([A-Za-z_]\w*(?:\s*,\s*[A-Za-z_]\w*)*)\s*=\s*([^;]+);"
+        )
+        for match in pattern.finditer(text):
+            names = [name.strip() for name in match[1].split(",")]
+            values = split_args(match[2])
+            if len(names) == len(values):
+                for name, value in zip(names, values):
+                    env[name] = value.strip()
+        return env
+
+    def substitute(self, text, env):
+        simple = re.compile(
+            r"@\w+(?::\d+)?|REG\[@\w+(?::\d+)?\]|REG\[[A-Za-z_]\w*\]"
+        )
+
+        def replace(match):
+            name = match[0]
+            if name in env:
+                value = env[name].strip()
+                return value if simple.fullmatch(value) else "(" + value + ")"
+            return name
+
+        for _ in range(16):
+            out = re.sub(r"(?<![@\w.])[A-Za-z_]\w*", replace, text)
+            if out == text:
+                return out
+            text = out
+        raise ValueError("recursive return alias")
+
+    def number(self, text, env=None):
+        if env:
+            text = self.substitute(text, env)
+        text = strip_parens(text.strip())
+        text = re.sub(r"@\w+(?::\d+)?", lambda m: str(self.index(m[0])), text)
+        try:
+            tree = ast.parse(text, mode="eval")
+        except SyntaxError as exc:
+            raise ValueError("invalid numeric operand") from exc
+
+        def run(node):
+            if isinstance(node, ast.Expression):
+                return run(node.body)
+            if isinstance(node, ast.Constant) and isinstance(node.value, int):
+                return node.value
+            if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+                return -run(node.operand)
+            if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.UAdd):
+                return run(node.operand)
+            if isinstance(node, ast.BinOp):
+                left, right = run(node.left), run(node.right)
+                if isinstance(node.op, ast.Add):
+                    return left + right
+                if isinstance(node.op, ast.Sub):
+                    return left - right
+                if isinstance(node.op, ast.Mult):
+                    return left * right
+                if isinstance(node.op, ast.FloorDiv) and right:
+                    return left // right
+                if isinstance(node.op, ast.Mod) and right:
+                    return left % right
+            raise ValueError("unsupported numeric operand")
+
+        return run(tree)
+
+    def value(self, text, env):
+        text = strip_parens(self.substitute(text.strip(), env))
+        table = re.fullmatch(rf"REG\[(.*)\]", text)
+        if table:
+            inner = strip_parens(table[1].strip())
+            if re.fullmatch(r"@\w+(?::\d+)?", inner):
+                return "r" + str(self.index(inner))
+            return "r" + str(self.number(inner))
+        field = re.fullmatch(r"@\w+(?::\d+)?", text)
+        if field:
+            return literal(self.reads[text])
+        if re.fullmatch(r"-?\d+(?:\.\d+)?", text):
+            return text
+        if text in ("true", "false", "nil"):
+            return text
+        raise ValueError("unrecognized return operand")
+
     def statement(self, h):
+        multi = re.fullmatch(rf"({REG}(?:,{REG})*)=({REG})\((.*)\)", h)
+        if multi:
+            outputs = tuple(self.arg(x) for x in multi[1].split(","))
+            params = [self.arg(multi[2])]
+            args = multi[3]
+            spread = re.search(f"\\w+\\(({REG}),1,\\1\\.n\\)$", args)
+            if spread:
+                args = args[: spread.start()].rstrip(",")
+            if args:
+                params.extend(self.arg(item) for item in split_args(args))
+            if spread:
+                params.append("*" + self.arg(spread[1]))
+            return Op("call", outputs, tuple(params))
         match = re.fullmatch(f"({REG})(?:\\[({ATOM})\\])?=(.+)", h)
         out = ()
         if match:
@@ -142,7 +287,7 @@ class Step:
                 return Op("set", (), (dst, self.arg(key), self.arg(h)))
             if h == "{}":
                 return Op("table", out)
-            if EXPR.fullmatch(h):
+            if EXPR.fullmatch(h) or (h.startswith("not(") and h.endswith(")")):
                 return Op("expr", out, *self.expression(h))
             get = INDEX.fullmatch(h)
             if get:
@@ -188,23 +333,76 @@ class Step:
 
     def returning(self, h):
         before, sep, tail = h.rpartition("return ")
-        fields = re.findall(ATOM, before.split("end;")[-1])
         if not sep:
             raise ValueError("missing return")
-        if tail.startswith("false,false;"):
-            return Op("return")
-        if tail.startswith("false,false,"):
-            return Op("return", (), registers(*map(self.index, fields[-2:])))
-        if tail.startswith("true,true,"):
-            return Op("tail", (), ("r" + str(self.index(fields[0])), *map(self.arg, fields[1:])))
-        if tail.startswith("false,true,REG["):
-            return Op("return", (), ("*r" + str(self.index(fields[-1])),))
-        if tail.startswith("false,true,"):
+        text = tail.strip()
+        if text.endswith(";"):
+            text = text[:-1]
+        parts = split_args(text)
+        if len(parts) < 2 or parts[0] not in ("true", "false") or parts[1] not in ("true", "false"):
+            raise ValueError("unsupported return")
+        first, second, rest = parts[0] == "true", parts[1] == "true", parts[2:]
+        env = self.environment(before)
+        if not first and not second:
+            if not rest:
+                return Op("return")
+            if len(rest) == 2:
+                base, end = self.number(rest[0], env), self.number(rest[1], env)
+                if end < base:
+                    raise ValueError("unsupported return")
+                return Op("return", (), registers(base, end - base + 1))
+            raise ValueError("unsupported return")
+        if not first and second:
+            if len(rest) != 1:
+                raise ValueError("unsupported return")
+            source = strip_parens(self.substitute(rest[0].strip(), env))
+            table = re.fullmatch(r"REG\[(.*)\]", source)
+            if table:
+                return Op("return", (), ("*r" + str(self.number(table[1], env)),))
+            packed = re.fullmatch(r"J\((.*)\)", source)
+            if packed:
+                return Op("return", (), tuple(self.value(item, env) for item in split_args(packed[1])))
+            fields = re.findall(ATOM, before.split("end;")[-1])
             args = list(map(self.arg, fields))
-            if ".n" in tail and len(args) >= 2 and args[-2] == args[-1]:
+            if ".n" in text and len(args) >= 2 and args[-2] == args[-1]:
                 args[-2:] = ["*" + args[-1]]
             return Op("return", (), tuple(args))
-        raise ValueError("unsupported return")
+        if first and not second:
+            if len(rest) != 2:
+                raise ValueError("unsupported return")
+            base, end = self.number(rest[0], env), self.number(rest[1], env)
+            if end < base:
+                raise ValueError("unsupported return")
+            return Op("tail", (), ("r" + str(base), *registers(base + 1, end - base)))
+        if len(rest) != 2:
+            raise ValueError("unsupported return")
+        base = self.number(rest[0], env)
+        source = strip_parens(self.substitute(rest[1].strip(), env))
+        table = re.fullmatch(r"REG\[(.*)\]", source)
+        if table:
+            return Op("tail", (), ("r" + str(base), "*r" + str(self.number(table[1], env))))
+        packed = re.fullmatch(r"J\((.*)\)", source)
+        if not packed:
+            raise ValueError("unsupported return")
+        args = []
+        for item in split_args(packed[1]):
+            item = strip_parens(self.substitute(item.strip(), env))
+            spread = re.fullmatch(r"I\((.*)\)", item)
+            if not spread:
+                args.append(self.value(item, env))
+                continue
+            pieces = split_args(spread[1])
+            if len(pieces) != 3:
+                raise ValueError("unsupported return spread")
+            inner = strip_parens(pieces[0].strip())
+            table = re.fullmatch(r"REG\[(.*)\]", inner)
+            limit = re.fullmatch(r"REG\[(.*)\]\.n", strip_parens(pieces[2].strip()))
+            if not table or not limit or self.number(pieces[1], env) != 1:
+                raise ValueError("unsupported return spread")
+            if self.number(table[1], env) != self.number(limit[1], env):
+                raise ValueError("unsupported partial return spread")
+            args.append("*r" + str(self.number(table[1], env)))
+        return Op("tail", (), ("r" + str(base), *args))
 
     def decode_part(self, h, arity):
         fields = re.findall(FIELD, h)
@@ -322,6 +520,11 @@ class Step:
         )
         if upvalue_store:
             return Op("vm")
+        cell_write = re.fullmatch(
+            r"(\w+)=(\w+)\[(" + FIELD + r")\];\1\[4\]\[\1\[6\]\]=(" + ATOM + r");", h
+        )
+        if cell_write:
+            return Op("expr", ("u" + str(self.index(cell_write[3])),), (self.arg(cell_write[4]),))
         if re.search(r"\[\d\]\[\w+\[\d\]\]", h):
             ref = "u" + str(self.index(fields[0]))
             slot = "r" + str(self.index(fields[1]))
@@ -338,11 +541,11 @@ class Step:
             return Op("vm")
         cell_closes = h.count("[5]=")
         if (
-            h.startswith("if X then ")
+            re.match(r"if [A-Za-z_]\w* then ", h)
             and h.endswith("end;")
             and 1 <= cell_closes <= 3
-            and h.count("[6]=REG[") == cell_closes
-            and h.count("[4]=6;") == cell_closes
+            and h.count("[6]=REG[") + h.count("[6]=5;") == cell_closes
+            and h.count("[4]=") == cell_closes
             and h.count("]=nil;") == cell_closes
             and "PC" not in h
         ):

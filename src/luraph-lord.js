@@ -130,7 +130,7 @@ function partialNoteFromReport(report) {
  * @returns {Promise<{ok:boolean, code?:string, how?:string, verification?:object,
  *   meta?:object, error?:string}|null>}
  */
-export async function deobfuscateLuraphLord(source, { filename = 'input.lua', timeoutMs = 420_000, version = null } = {}) {
+export async function deobfuscateLuraphLord(source, { filename = 'input.lua', timeoutMs = 420_000, version = null, signal = null } = {}) {
   if (!hasLuraphLord()) return { ok: false, error: 'luraph-lord vendor not prepared (deob.py or bin/luau missing)' };
   const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lord-'));
   const inPath = path.join(workDir, filename.replace(/[^\w.\-]+/g, '_') || 'input.lua');
@@ -147,7 +147,11 @@ export async function deobfuscateLuraphLord(source, { filename = 'input.lua', ti
       label: 'luraph-lord',
       maxBuffer: 64 * 1024 * 1024,
       cwd: LORD_ROOT,
+      signal,
     });
+    if (r.killed && signal?.aborted) {
+      return { ok: false, error: 'lord aborted — superseded by a preferred lane or the hybrid v15 cap' };
+    }
     // The CLI writes the result next to the input (output/<name>) or at -o.
     const candidates = [
       path.join(workDir, 'out.lua'),
@@ -182,10 +186,30 @@ export async function deobfuscateLuraphLord(source, { filename = 'input.lua', ti
       );
     const verification = verifyCode(code, { lang: 'lua', filename: 'deobfuscated.luau' });
     const report = readReport(workDir);
-    const partialRecovery = !isTrace && (
+    const num = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
+    // A lift is structurally complete when the engine left no unlifted blocks,
+    // no unstructured jumps, no pending constant requests and no uncaptured
+    // runtime functions. The runtime probe can still stop early on the
+    // script's own control flow (e.g. a deliberate wait loop in an
+    // anti-sandbox branch) — that alone does not make the static lift partial.
+    const structurallyComplete = !isTrace && Boolean(report)
+      && num(report.functions) > 0
+      && num(report.errors) === 0
+      && num(report.fallbacks) === 0
+      && num(report.pending_constant_requests) === 0
+      && num(report.opaque_runtime_functions) === 0
+      && !report.lift_error
+      && !report.lenient_create_recovery
+      && !(Array.isArray(report.disabled_trap_functions) && report.disabled_trap_functions.length > 0);
+    const partialRecovery = !isTrace && !structurallyComplete && (
       report?.recovery_status === 'partial'
       || /^--\s*PARTIAL RECOVERY:/m.test(code.slice(0, 400))
     );
+    const runtimeStatus = String(report?.runtime_status || '').trim();
+    const runtimeStopped = Boolean(runtimeStatus) && !/^finished/i.test(runtimeStatus);
+    const completeNote = !isTrace && structurallyComplete
+      ? `**Full lift** — ${num(report.functions)} function${num(report.functions) === 1 ? '' : 's'} lifted; 0 unlifted blocks; 0 unresolved constants.${runtimeStopped ? ` The offline runtime probe stopped before the script returned (${runtimeStatus.replace(/\s+/g, ' ').slice(0, 100)}); every captured VM prototype was still lifted statically from the bytecode.` : ''}`
+      : null;
     return {
       ok: true,
       code,
@@ -193,13 +217,15 @@ export async function deobfuscateLuraphLord(source, { filename = 'input.lua', ti
         ? `Luraph ${version || ''} behaviour trace (lord engine — lift declined)`
         : partialRecovery
           ? `Luraph ${version || '14.x–15.2'} partial lift (lord engine — dynamic VM capture + static lift)`
-          : `Luraph ${version || '14.x–15.2'} dynamic VM capture + static lift (lord engine)`,
+          : `Luraph ${version || '14.x–15.2'} full static lift (lord engine — dynamic VM capture + static lift)`,
       verification,
       meta: {
         report,
         trace: isTrace,
         partial: partialRecovery,
-        partialNote: partialRecovery ? partialNoteFromReport(report) : null,
+        partialNote: partialRecovery ? partialNoteFromReport(report) : completeNote,
+        structurallyComplete,
+        runtimeStopped,
         version,
       },
     };
